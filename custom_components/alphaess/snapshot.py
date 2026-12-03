@@ -41,7 +41,7 @@ TO_REDACT_RAW = frozenset(TO_REDACT_DATA) | frozenset(TO_REDACT_CONFIG) | frozen
 # key and the dongle serial in the clear; these are their raw field names.
 TO_REDACT_LOCAL = frozenset({
     "ip", "connssid", "wifiip", "wifimask", "wifigateway",
-    "sn", "key", "username", "password",
+    "sn", "key", "apn", "username", "password",
 })
 
 _SYSTEM_KEYS = ("sysSn",)

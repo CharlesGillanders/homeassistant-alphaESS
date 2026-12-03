@@ -67,6 +67,12 @@ CONF_PARENT_INVERTER = "parent_inverter_serial"
 CONF_INVERTER_MODEL = "inverter_model"
 CONF_EV_CHARGER_MODEL = "ev_charger_model"
 CONF_DISABLE_NOTIFICATIONS = "disable_notifications"
+CONF_CONTROL_PROFILE = "control_profile"
+PROFILE_AUTOMATIC = "automatic"
+PROFILE_PRICE_BASED = "price_based"
+PROFILE_SELF_CONSUMPTION_PLUS = "self_consumption_plus"
+PROFILE_SELF_CONSUMPTION_RESERVE = "self_consumption_reserve"
+PROFILE_LEGACY_SCHEDULE_ON_NULL = "legacy_schedule_on_null"
 CONF_SCAN_INTERVAL_SECONDS = "scan_interval_seconds"
 
 KNOWN_INVERTERS = ["Storion-S5", "SMILE5-INV", "VT1000", "SMILE-T10-HV-INV", "SMILE-G3-B5-INV", "SMILE-G3-T10-INV", "SMILE-S6-HV-INV"]  # List of known inverters

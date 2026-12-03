@@ -32,6 +32,7 @@ _LOGGER = logging.getLogger(__name__)
 
 # Read-only platform; the coordinator centralizes polling.
 PARALLEL_UPDATES = 0
+LOCAL_SENSOR_KEYS = frozenset(description.key for description in LOCAL_IP_SYSTEM_SENSORS)
 
 
 # Map common currency symbols to ISO 4217 codes.
@@ -122,7 +123,6 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
 
             _LOGGER.info("New Inverter: Serial: %s, Model: %s", serial, model)
 
-            has_local_ip_data = AlphaESSNames.localIP in data
             inverter_device_info = build_inverter_device_info(serial, data)
 
             inverter_entities: list[AlphaESSSensor] = []
@@ -166,11 +166,7 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
                         )
                     )
 
-            if (
-                has_local_ip_data
-                and data.get(AlphaESSNames.localIP) != '0'
-                and data.get(AlphaESSNames.deviceStatus) is not None
-            ):
+            if coordinator.ip_address_map.get(serial) or data.get(AlphaESSNames.localIP) not in (None, "", "0"):
                 _LOGGER.info("New local IP system sensor for %s", serial)
                 for description in LOCAL_IP_SYSTEM_SENSORS:
                     inverter_entities.append(
@@ -252,7 +248,7 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
         if self._key in (AlphaESSNames.pev, AlphaESSNames.ElectricVehiclePowerOne):
             return serial_data.get(AlphaESSNames.ElectricVehiclePowerOne) is not None
 
-        if self._key in EV_CONNECTOR_POWER_KEYS:
+        if self._key in EV_CONNECTOR_POWER_KEYS or self._key in LOCAL_SENSOR_KEYS:
             return serial_data.get(self._key) is not None
 
         # Summary sensors from the getSumDataForCustomer endpoint affected by

@@ -65,6 +65,7 @@ Select the pencil (**Reconfigure**) on an inverter's row under the AlphaESS entr
 
 - **IP Address (optional)**: the local IP address of the inverter's dongle. See [Local Inverter Support](#local-inverter-support).
 - **Disable notifications on charge/discharge confirmation**: on by default. Turn it off to get a persistent notification for each duration button, schedule Apply or Discard, Reset and EV charger command, including the ones that fail. Failures are raised in Home Assistant either way.
+- **Battery controls** selects which battery settings Home Assistant can change on this inverter. See [Battery control profiles](#battery-control-profiles).
 - **Unbind inverter from account**: unbinds the system from your AlphaESS developer account and removes it from Home Assistant.
 
 ### Adding an inverter
@@ -79,29 +80,34 @@ If AlphaESS rejects the AppID and AppSecret, for example after the secret was re
 
 ## Charge and discharge schedules
 
-The periodic schedule API (`getTimeChargeBySn`/`setTimeChargeBySn`) — the
-list-based schedule used by recent versions of the AlphaESS app — is the
-**primary** schedule store. Whenever AlphaESS lets your developer account read
-it, it is the only store the integration touches.
+Home Assistant uses `getTimeChargeBySn` and `setTimeChargeBySn` for a
+readable periodic schedule. If AlphaESS rejects the periodic read with
+`6017`, Automatic uses the older two-slot charge and discharge settings.
+A refusal on a periodic **write** leaves the schedule read-only. Per-period
+power is available only through the periodic endpoints.
 
-The older fixed-slot endpoints (`getChargeConfigInfo`/`updateChargeConfigInfo`,
-`getDisChargeConfigInfo`/`updateDisChargeConfigInfo`) remain solely as a
-**backup**: a definitive `6017 No operation permissions` on the periodic read
-switches that system to the legacy two-slot surface, because until AlphaESS
-grants the permission it is the only control path the OpenAPI offers. Ask
-AlphaESS to enable the timed charge/discharge permission for your developer
-account to move to the primary store.
+### Battery control profiles
 
-A system is always in exactly one mode — the two stores are never read
-together, merged, or mirrored. Issue #269 showed what mixing them does:
-hidden values, phantom conflicts, and writes the server accepts without
-acting on. Two backup-mode caveats, from live probing of the new server:
-the inverter there may not act on the legacy *discharge* store even though it
-accepts the write, and per-period **power** setpoints exist only in the
-periodic store, so the Power entities stay unavailable in backup mode. A
-system whose periodic *read* works but whose *write* is refused stays
-fail-closed rather than falling back: the app-facing periodic store governs
-that inverter, and editing a store it ignores would only mislead.
+Select **Reconfigure → Battery controls** on the inverter's row. Check the
+working mode in the AlphaESS app first. The public API cannot report it.
+Selecting a profile changes what Home Assistant can write on this inverter.
+
+| Battery controls | When to use it |
+| --- | --- |
+| **Automatic** (default) | Keep the existing scheduling behavior. If all five periodic fields are null, monitoring continues and timed controls stay unavailable. |
+| **Price-Based Control (read-only)** | Let the AlphaESS app manage the battery. Home Assistant blocks battery reserve and timed schedule changes, including service calls from existing automations, even when the cloud returns a populated schedule. |
+| **Self-Consumption Plus (read-only)** | Select this when the AlphaESS app shows Self-Consumption Plus, available on supported Australian systems. Set the daily grid-charging window and optional energy cap in the app. Home Assistant keeps monitoring and blocks schedule and backup reserve changes. |
+| **Self-Consumption backup reserve** | Use the app's Self-Consumption mode with both timed schedules disabled. The **Battery Backup Reserve** number and `alphaess.set_backup_reserve` change the legacy discharge cutoff. Timed schedule edits are disabled. |
+| **Legacy two-slot scheduling when periodic data is empty** | Use only after confirming the inverter follows the two legacy slots. An explicit five-null periodic read and complete legacy settings allow timed controls to use those slots. A populated legacy response alone cannot establish which settings the inverter follows. |
+
+Update the profile before switching modes in the AlphaESS app. A reserve
+or schedule write accepted by the legacy API can have different effects
+across inverter models. Verify the first change against the app.
+
+With Self-Consumption Plus, the battery can charge from solar and the grid
+during the configured window. It returns to ordinary Self-Consumption when
+the window ends or the daily grid-energy cap is reached. The public API does
+not document controls for this window or cap. [AlphaESS Self-Consumption Plus guide](https://docs.alphaess.com/apps/alphaess-app/resi/modes/self-consumption-plus.html)
 
 ### Editing schedules with Home Assistant entities
 
@@ -354,6 +360,12 @@ known, unrelated immediate writes are refused rather than borrowing a pending
 draft or guessing. Stage both switch choices and press Apply once to establish
 the pair.
 
+When upgrading from v0.9.0, older saved switch values have no record of
+which scheduling endpoint supplied them. For a periodic schedule, set both
+switches to the intended values and press **Apply Charge/Discharge Schedule**
+once if Home Assistant asks for the enable flags. Subsequent restarts restore
+values confirmed for the periodic endpoint.
+
 **Or tell the integration to assume.** Systems in the UK and Europe read the
 pair back as `0/0` whatever the app shows, so a fresh install there has no
 record at all, and every one-sided write — a service call from an automation,
@@ -367,19 +379,21 @@ most once per system per session; the log says when it was. Leave it off if
 either scheduled charging or scheduled discharging is meant to stay off in
 the app, and set the switches instead. It is off by default.
 
-Schedule controls are gated only by whether a complete governing store can be
-read and safely replaced. A recorded `0/0` pair does not lock them, because the
+Timed schedule writes require a profile that permits them and a complete
+schedule that can be read and safely replaced. A recorded `0/0` pair does not lock them, because the
 same flags and schedule contents cannot tell Home Assistant which working mode
 the AlphaESS app selected. In legacy backup mode the flags are read-write fields,
 but they still are not treated as an overall working-mode endpoint.
 
 The diagnostic sensor `Periodic Schedule Read` reports:
 
-- `readable` - the periodic resource can be read; the primary store governs;
+- `readable` - Home Assistant obtained the periodic settings.
 - `unreadable` - AlphaESS definitively rejected the GET with error `6017`.
-  The system runs on the legacy backup: schedule controls work through the
-  two-slot endpoints, except the per-period Power entities, which exist only
-  in the periodic store; or
+  Automatic can use the two-slot endpoints when the legacy settings are complete.
+- `no_schedule_data` - AlphaESS returned null for the cycle type, both enable
+  flags and both period lists. Home Assistant checks again on subsequent full
+  polls. Repeated identical responses produce one warning per inverter until
+  the condition changes.
 - `unknown` - the integration has not yet obtained a definitive usable response.
 
 An empty or malformed response, a transient error, or an `unknown` read state
@@ -395,7 +409,7 @@ most of what a report needs, without anyone having to sign API requests by hand.
 Alongside the usual entry and entity data, the `schedule` section carries one
 atomic completed-poll snapshot per inverter:
 
-- `governing_store` and `periodic_read` — which surface the system is on;
+- `control_profile`, `governing_store` and `periodic_read` identify the local selection, scheduling endpoint and latest periodic read result;
 - `capabilities` — schedule read/write capability plus the explicit fact that
   working mode is unavailable through OpenAPI;
 - `enable_intent` / `enable_last_sent` — the write-only pair, which nothing else
@@ -422,7 +436,7 @@ API actually returned, call the `alphaess.export_raw_snapshot` action
 (Developer tools → Actions, or from a script with `response_variable`). It
 returns the last response the integration received from every OpenAPI
 endpoint it uses — `getEssList`, the summary/energy/power reads,
-`getTimeChargeBySn`, the legacy config reads in backup mode, the EV charger
+`getTimeChargeBySn`, any legacy configuration reads, the EV charger
 reads, the local dongle read when an IP is configured — plus the request
 each answered, the parsed data, the schedule state and the coordinator's
 pacing. Nothing is requested from AlphaESS; it is what Home Assistant already
@@ -596,6 +610,11 @@ address set, the integration also reads the dongle directly:
 - when the cloud API cannot be reached, the local sensors keep updating while
   the cloud sensors become unavailable.
 
+Ethernet and 4G status come from the dongle's live connection readings.
+If the dongle disables an interface in its network selector or supplies no reading for
+it, its status sensor is unavailable. The hardware and software versions on
+the local page identify the communications dongle.
+
 To set or change the address, for example after a DHCP change, select the
 pencil (**Reconfigure**) on the inverter's row under the AlphaESS entry and fill
 in **IP Address (optional)**. Clear the field, or enter `0`, to stop using it;
@@ -703,6 +722,34 @@ data:
   dp2end: "00:00"
   dischargecutoffsoc: 10
 ```
+
+### Set global battery backup reserve
+
+In the AlphaESS app, confirm **Self-Consumption** mode and disable both timed
+schedules. In Home Assistant, select **Self-Consumption backup reserve** on
+that inverter. Set its **Battery Backup Reserve** number or use this action
+in an automation:
+
+```yaml
+action: alphaess.set_backup_reserve
+data:
+  serial: "YOUR_INVERTER_SERIAL"
+  reserve: 20
+```
+
+The action reads current settings, keeps the disabled timers and their saved
+windows, changes `batUseCap`, and checks the discharge settings returned by
+AlphaESS. It works with an unconfigured periodic schedule or with valid
+periods whose two enable flags explicitly read as disabled. It also supports
+systems where AlphaESS refuses the periodic read with `6017`. The portal
+documents one legacy discharge update per 24 hours. The integration's
+readback verifies the cloud setting. Check **Battery Backup Reserve** in the
+app to confirm the effect on your inverter.
+
+If an older automation used `setbatterydischarge` with two zero-length
+windows solely to change the global reserve, replace that action with
+`set_backup_reserve`. The existing discharge action still edits timed
+discharge, and its SOC value on periodic systems applies to the periods.
 
 ### Alpha ESS: Export Raw Snapshot
 

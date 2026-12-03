@@ -744,6 +744,61 @@ class TestEndpointOutcomes:
 
 
 class TestRefresh:
+    async def test_five_null_fields_expire_the_periodic_store_and_recover(
+        self, make_coordinator, mock_api, caplog
+    ):
+        periodic = _daily_schedule()
+        coordinator = _seed(make_coordinator(), periodic=periodic, readable=True)
+        coordinator.stage_schedule_change(SERIAL, charge={"timeChaf1": "03:00"})
+        empty = dict.fromkeys((
+            "executeCycleType", "gridChargeCycle", "ctrDisCycle",
+            "chargeTimeList", "dischargeTimeList",
+        ))
+        mock_api.getTimeChargeBySn.return_value = {"sysSn": SERIAL, **empty}
+        with caplog.at_level(logging.WARNING):
+            await coordinator.async_probe_periodic_readable(SERIAL)
+            await coordinator.async_probe_periodic_readable(SERIAL)
+            with pytest.raises(ScheduleWriteError, match="no periodic schedule data"):
+                await coordinator.async_apply_schedule_draft(SERIAL)
+
+        diagnostics = coordinator.schedule_diagnostics(SERIAL)
+        assert diagnostics["periodic_read"] == "no_schedule_data"
+        assert diagnostics["periodic_snapshot"] is None
+        assert diagnostics["governing_store"] == "none"
+        assert diagnostics["capabilities"]["can_stage_schedule"] is False
+        assert diagnostics["draft"] is not None
+        assert "charge_timeChaf1" not in coordinator.data[SERIAL]
+        assert caplog.text.count("the cloud returned five null fields") == 1
+        with pytest.raises(ScheduleWriteError, match="no periodic schedule data"):
+            coordinator.stage_schedule_change(SERIAL, discharge={"ctrDis": 1})
+        mock_api.setTimeChargeBySn.assert_not_awaited()
+        mock_api.updateChargeConfigInfo.assert_not_awaited()
+        mock_api.updateDisChargeConfigInfo.assert_not_awaited()
+
+        mock_api.getTimeChargeBySn.return_value = periodic
+        assert await coordinator.async_probe_periodic_readable(SERIAL) is True
+        assert coordinator.get_periodic_read_state(SERIAL) == "readable"
+        assert coordinator.can_stage_schedule(SERIAL)
+        mock_api.getTimeChargeBySn.return_value = empty
+        await coordinator.async_probe_periodic_readable(SERIAL)
+        assert caplog.text.count("the cloud returned five null fields") == 2
+
+    async def test_missing_field_is_malformed_and_warnings_are_per_inverter(
+        self, make_coordinator, mock_api, caplog
+    ):
+        coordinator = make_coordinator()
+        mock_api.getTimeChargeBySn.return_value = dict.fromkeys((
+            "executeCycleType", "gridChargeCycle", "chargeTimeList", "dischargeTimeList",
+        ))
+        for serial in ("first", "second", "first", "second"):
+            await coordinator.async_probe_periodic_readable(serial)
+            assert coordinator.get_periodic_read_state(serial) == "unknown"
+        assert caplog.text.count("omitted a valid executeCycleType") == 2
+        mock_api.getTimeChargeBySn.return_value = {"executeCycleType": 0}
+        await coordinator.async_probe_periodic_readable("first")
+        await coordinator.async_probe_periodic_readable("first")
+        assert caplog.text.count("omitted chargeTimeList") == 1
+
     async def test_known_readable_periodic_schedule_is_refreshed(
         self, make_coordinator, mock_api
     ):
@@ -754,7 +809,7 @@ class TestRefresh:
         coordinator = _seed(make_coordinator(), periodic=original, readable=True)
         mock_api.getTimeChargeBySn.return_value = deepcopy(changed)
 
-        await coordinator._async_resolve_unknown_periodic_read()
+        await coordinator._async_refresh_periodic_schedules([{"sysSn": SERIAL}])
 
         mock_api.getTimeChargeBySn.assert_awaited_once_with(SERIAL)
         assert coordinator._periodic_schedules[SERIAL] == _cached(changed)

@@ -106,6 +106,11 @@ SERVICE_BATTERY_DISCHARGE_SCHEMA = vol.Schema(
 )
 
 SERVICE_EXPORT_RAW_SNAPSHOT = "export_raw_snapshot"
+SERVICE_SET_BACKUP_RESERVE = "set_backup_reserve"
+SERVICE_SET_BACKUP_RESERVE_SCHEMA = vol.Schema({
+    vol.Required("serial"): cv.string,
+    vol.Required("reserve"): vol.All(vol.Coerce(float), vol.Range(min=10, max=100)),
+})
 
 # Any one of these picks the entry; with a single loaded entry none is needed.
 SERVICE_EXPORT_RAW_SNAPSHOT_SCHEMA = vol.Schema(
@@ -377,6 +382,13 @@ async def _async_service_battery_charge(call: ServiceCall) -> None:
     except AlphaESSApiError as err:
         raise HomeAssistantError(
             f"AlphaESS rejected the charge settings for {serial}: {err}") from err
+
+
+async def _async_service_backup_reserve(call: ServiceCall) -> None:
+    """Set the Self-Consumption reserve independently of schedule entities."""
+    serial = call.data["serial"]
+    coordinator = _resolve_coordinator_for_serial(call.hass, serial)
+    await coordinator.async_set_backup_reserve(serial, call.data["reserve"])
 
 
 async def _async_service_battery_discharge(call: ServiceCall) -> None:
@@ -674,6 +686,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> 
             SERVICE_BATTERY_DISCHARGE_SCHEMA)
 
         hass.services.async_register(
+            DOMAIN, SERVICE_SET_BACKUP_RESERVE, _async_service_backup_reserve,
+            SERVICE_SET_BACKUP_RESERVE_SCHEMA)
+
+        hass.services.async_register(
             DOMAIN, SERVICE_EXPORT_RAW_SNAPSHOT,
             _async_service_export_raw_snapshot,
             SERVICE_EXPORT_RAW_SNAPSHOT_SCHEMA,
@@ -699,6 +715,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) ->
             hass.services.async_remove(DOMAIN, 'setbatterycharge')
             hass.services.async_remove(DOMAIN, 'setbatterydischarge')
             hass.services.async_remove(DOMAIN, SERVICE_EXPORT_RAW_SNAPSHOT)
+            hass.services.async_remove(DOMAIN, SERVICE_SET_BACKUP_RESERVE)
 
     return unload_ok
 

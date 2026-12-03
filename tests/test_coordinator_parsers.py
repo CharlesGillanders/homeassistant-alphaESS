@@ -206,6 +206,23 @@ class TestParsePowerData:
 
 
 class TestParseEvData:
+    @pytest.mark.parametrize(("payload", "expected"), [
+        ([{"evchargerStatus": 0}], 0),
+        ({"evchargerStatus": "3"}, 3),
+        ([None, {"evchargerSn": "EV123", "evchargerStatus": 4}], 4),
+        ([{"evchargerSn": "EV-other", "evchargerStatus": 3}], None),
+        ([{"evchargerStatus": 2}, {"evchargerStatus": 3}], None),
+        ([{"evchargerSn": "EV123", "evchargerStatus": 2},
+          {"evchargerSn": "EV123", "evchargerStatus": 3}], None),
+        ([], None),
+        (["bad row"], None),
+        ({"evchargerStatus": True}, None),
+        ({"evchargerStatus": "invalid"}, None),
+        ({}, None),
+    ])
+    def test_charger_status(self, parser, payload, expected):
+        assert parser.parse_ev_status(payload, "EV123") == expected
+
     def test_list_payload(self, parser):
         data = parser.parse_ev_data(
             [{"evchargerSn": "EV123", "evchargerModel": "SMILE-EVCT11"}],
@@ -221,8 +238,26 @@ class TestParseEvData:
 
 
 class TestParseLocalIpData:
-    def test_empty(self, parser):
-        assert parser.parse_local_ip_data({}) == {}
+    @pytest.mark.parametrize("raw", [None, {}, {"status": None, "device_info": None}, {"status": [], "device_info": ""}])
+    def test_empty(self, parser, raw):
+        assert parser.parse_local_ip_data(raw) == {}
+
+    @pytest.mark.parametrize("module", [0, "0", None])
+    def test_connection_codes_come_from_status(self, parser, module):
+        info = {} if module is None else {"ethmoudle": module, "g4moudle": module}
+        parsed = parser.parse_local_ip_data({"status": {"ethstatus": -1, "g4status": -3}, "device_info": info})
+        assert parsed[AlphaESSNames.ethernetModule] == -1
+        assert parsed[AlphaESSNames.fourGModule] == -3
+
+    def test_unsupported_modules_do_not_publish_connection_states(self, parser):
+        parsed = parser.parse_local_ip_data({
+            "status": {"serverstatus": 0, "wifistatus": 5, "ethstatus": 0, "g4status": 0},
+            "device_info": {"ethmoudle": -1, "g4moudle": -1},
+        })
+        assert parsed[AlphaESSNames.wifiStatus] == 5
+        assert parsed[AlphaESSNames.cloudConnectionStatus] == 0
+        assert parsed[AlphaESSNames.ethernetModule] is None
+        assert parsed[AlphaESSNames.fourGModule] is None
 
     def test_payload(self, parser):
         data = parser.parse_local_ip_data(

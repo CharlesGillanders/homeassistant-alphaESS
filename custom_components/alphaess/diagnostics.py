@@ -17,11 +17,13 @@ TO_REDACT_CONFIG = {"AppID", "AppSecret"}
 TO_REDACT_DATA = {
     AlphaESSNames.deviceSerialNumber,
     AlphaESSNames.registerKey,
+    AlphaESSNames.apn,
     AlphaESSNames.username,
     AlphaESSNames.password,
     AlphaESSNames.connectedSSID,
     AlphaESSNames.localIP,
     AlphaESSNames.wifiIP,
+    AlphaESSNames.wifiMask,
     AlphaESSNames.wifiGateway,
     AlphaESSNames.evchargersn,
 }

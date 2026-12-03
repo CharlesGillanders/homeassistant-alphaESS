@@ -32,7 +32,11 @@ from custom_components.alphaess.sensorlist import (
     EV_CHARGER_BINARY_SENSORS,
     INVERTER_BINARY_SENSORS,
 )
-from custom_components.alphaess.switch import ATTR_LAST_CONFIRMED_STATE, AlphaSwitch
+from custom_components.alphaess.switch import (
+    ATTR_CONFIRMED_SCHEDULE_STORE,
+    ATTR_LAST_CONFIRMED_STATE,
+    AlphaSwitch,
+)
 from custom_components.alphaess.switch import async_setup_entry as switch_setup
 from custom_components.alphaess.time import AlphaTime
 from custom_components.alphaess.time import async_setup_entry as time_setup
@@ -957,7 +961,8 @@ class TestSwitchStateSurvivesRestart:
 
         assert staged_switch.is_on is False
         assert staged_switch.extra_state_attributes == {
-            ATTR_LAST_CONFIRMED_STATE: "on"
+            ATTR_LAST_CONFIRMED_STATE: "on",
+            ATTR_CONFIRMED_SCHEDULE_STORE: "periodic",
         }
 
         after_restart = make_coordinator()
@@ -989,13 +994,30 @@ class TestSwitchStateSurvivesRestart:
         switch.async_get_last_state = AsyncMock(
             return_value=SimpleNamespace(
                 state="on",
-                attributes={ATTR_LAST_CONFIRMED_STATE: "unknown"},
+                attributes={ATTR_LAST_CONFIRMED_STATE: "unknown", ATTR_CONFIRMED_SCHEDULE_STORE: "periodic"},
             )
         )
 
         await switch.async_added_to_hass()
 
         assert SERIAL not in coordinator._periodic_enable_intent
+
+    async def test_reserve_profile_retains_confirmed_periodic_discharge_flag_as_a_veto(
+        self, make_coordinator, monkeypatch
+    ):
+        coordinator = make_coordinator()
+        coordinator.data = {SERIAL: _complete_schedule_data()}
+        _seed_periodic(coordinator)
+        coordinator._periodic_enable_intent.clear()
+        monkeypatch.setattr(coordinator, "control_profile", lambda serial: "self_consumption_reserve")
+        switch = self._switch(coordinator, "ctrDis")
+        attributes = {ATTR_LAST_CONFIRMED_STATE: "on", ATTR_CONFIRMED_SCHEDULE_STORE: "periodic"}
+        switch.async_get_last_state = AsyncMock(return_value=SimpleNamespace(attributes=attributes))
+        await switch.async_added_to_hass()
+
+        assert coordinator.recorded_schedule_flag(SERIAL, "ctrDis") == 1
+        assert switch.extra_state_attributes == attributes
+        assert not switch.available
 
     async def test_missing_restore_state_leaves_the_question_open(
         self, make_coordinator
@@ -1011,31 +1033,47 @@ class TestSwitchStateSurvivesRestart:
 
         assert SERIAL not in coordinator._periodic_enable_intent
 
+    @pytest.mark.parametrize("state", [False, None])
+    async def test_periodic_flags_are_not_restored_to_an_empty_or_legacy_store(
+        self, make_coordinator, state
+    ):
+        coordinator = make_coordinator()
+        coordinator.data = {SERIAL: _complete_schedule_data()}
+        coordinator._periodic_readable[SERIAL] = state
+        switch = self._switch(coordinator)
+        switch.async_get_last_state = AsyncMock(return_value=SimpleNamespace(
+            state="on",
+            attributes={
+                ATTR_LAST_CONFIRMED_STATE: "on",
+                ATTR_CONFIRMED_SCHEDULE_STORE: "periodic",
+            },
+        ))
+        await switch.async_added_to_hass()
+        assert SERIAL not in coordinator._periodic_enable_intent
+
     @pytest.mark.parametrize(
-        ("coordinator_key", "state", "intent_key", "expected"),
+        "attributes",
         (
-            ("gridCharge", "on", "gridChargeCycle", 1),
-            ("gridCharge", "off", "gridChargeCycle", 0),
-            ("ctrDis", "on", "ctrDisCycle", 1),
+            {},
+            {ATTR_LAST_CONFIRMED_STATE: "on"},
+            {ATTR_LAST_CONFIRMED_STATE: "off", ATTR_CONFIRMED_SCHEDULE_STORE: "legacy"},
         ),
     )
-    async def test_legacy_state_without_attribute_is_a_one_time_fallback(
-        self, make_coordinator, coordinator_key, state, intent_key, expected
+    async def test_ambiguous_and_legacy_states_cannot_supply_periodic_flags(
+        self, make_coordinator, attributes
     ):
         coordinator = make_coordinator()
         coordinator.data = {SERIAL: _complete_schedule_data()}
         _seed_periodic(coordinator)
         coordinator._periodic_enable_intent.pop(SERIAL, None)
-        switch = self._switch(coordinator, coordinator_key)
+        switch = self._switch(coordinator)
         switch.async_get_last_state = AsyncMock(
-            return_value=SimpleNamespace(state=state)
+            return_value=SimpleNamespace(state="on", attributes=attributes)
         )
 
         await switch.async_added_to_hass()
 
-        assert coordinator._periodic_enable_intent[SERIAL] == {
-            intent_key: expected
-        }
+        assert SERIAL not in coordinator._periodic_enable_intent
 
     async def test_successful_pair_is_exposed_as_confirmed_attributes(
         self, make_coordinator, mock_api
@@ -1053,9 +1091,13 @@ class TestSwitchStateSurvivesRestart:
         await coordinator.async_apply_schedule_draft(SERIAL)
 
         grid = self._switch(coordinator, "gridCharge")
-        assert grid.extra_state_attributes == {ATTR_LAST_CONFIRMED_STATE: "on"}
+        assert grid.extra_state_attributes == {
+            ATTR_LAST_CONFIRMED_STATE: "on",
+            ATTR_CONFIRMED_SCHEDULE_STORE: "periodic",
+        }
         assert discharge.extra_state_attributes == {
-            ATTR_LAST_CONFIRMED_STATE: "off"
+            ATTR_LAST_CONFIRMED_STATE: "off",
+            ATTR_CONFIRMED_SCHEDULE_STORE: "periodic",
         }
         assert mock_api.setTimeChargeBySn.await_args.kwargs[
             "gridChargeCycle"

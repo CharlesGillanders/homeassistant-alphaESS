@@ -246,6 +246,8 @@ def _loaded(coordinator):
             AlphaESSNames.evchargersn: EV_SERIAL,
             AlphaESSNames.registerKey: "reg-key-value",
             AlphaESSNames.password: "wifi-pass-value",
+            AlphaESSNames.apn: "private-apn",
+            AlphaESSNames.wifiMask: "255.255.255.128",
             AlphaESSNames.PollMode: "normal",
             "entity_hint": f"switch.{SERIAL.lower()}_scheduled_charging",
             "enum_value": AlphaESSNames.PollMode,
@@ -299,7 +301,7 @@ def _loaded(coordinator):
                     "status": {"connssid": "MyWifi", "wifiip": "192.168.1.50"},
                     "device_info": {
                         "sn": "DONGLE123", "key": "regkey", "password": "pw",
-                        "sw": "1.2.3",
+                        "sw": "1.2.3", "apn": "private-apn",
                     },
                 },
             },
@@ -399,6 +401,8 @@ class TestTheExportRemovesEveryIdentity:
         # The parsed view and schedule state travel with the raw answers.
         assert first["data"]["Total Load"] == 5.0
         assert first["data"]["Register Key"] == "**REDACTED**"
+        assert first["data"]["APN"] == "**REDACTED**"
+        assert first["data"]["WiFi Mask"] == "**REDACTED**"
         # The parsed view redacts the charger serial by key, as the
         # diagnostics download does; the placeholder is for the raw bodies.
         assert first["data"]["EV Charger S/N"] == "**REDACTED**"
@@ -414,6 +418,7 @@ class TestTheExportRemovesEveryIdentity:
         assert local["response"]["status"]["connssid"] == "**REDACTED**"
         assert local["response"]["device_info"]["sn"] == "**REDACTED**"
         assert local["response"]["device_info"]["sw"] == "1.2.3"
+        assert local["response"]["device_info"]["apn"] == "**REDACTED**"
 
         # A system the coordinator no longer publishes still shows its answers.
         pruned = result["inverters"]["inverter_2"]

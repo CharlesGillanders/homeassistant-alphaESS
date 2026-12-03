@@ -108,6 +108,23 @@ class TestSensorSetup:
         names = {e._name for e in add_entities.entities}
         assert AlphaESSNames.localIP.value in names
 
+    async def test_configured_local_sensors_recover_from_offline_setup(self, mock_hass, make_coordinator, add_entities):
+        ip = "192.168.1.5"
+        coordinator = make_coordinator(ip_map={SERIAL: ip})
+        coordinator.data = {SERIAL: {"Model": "SMILE5-INV"}}
+        entry = _entry_for([_inverter_subentry(ip=ip)], coordinator)
+        await async_setup_entry(mock_hass, entry, add_entities)
+        sensors = {e._key: e for e in add_entities.entities}
+        assert not sensors[AlphaESSNames.softwareVersion].available
+        coordinator.data[SERIAL].update(coordinator.parser.parse_local_ip_data({
+            "ip": ip, "status": None, "device_info": {"sw": "4790221C22R", "ethmoudle": -1, "g4moudle": -1},
+        }))
+        assert sensors[AlphaESSNames.softwareVersion].available
+        assert sensors[AlphaESSNames.softwareVersion].native_value == "4790221C22R"
+        assert not sensors[AlphaESSNames.wifiStatus].available
+        assert not sensors[AlphaESSNames.ethernetModule].available
+        assert not sensors[AlphaESSNames.fourGModule].available
+
     async def test_ev_connector_sensors_skipped_when_absent(
         self, mock_hass, make_coordinator, add_entities
     ):

@@ -129,6 +129,8 @@ class TestDiagnostics:
                 AlphaESSNames.TotalLoad: 5.0,
                 AlphaESSNames.registerKey: "secret-key",
                 AlphaESSNames.password: "wifi-pass",
+                AlphaESSNames.wifiMask: "255.255.255.128",
+                AlphaESSNames.apn: "private-apn",
             }
         }
         entry = FakeEntry(
@@ -144,6 +146,8 @@ class TestDiagnostics:
         inverter = result["data"]["inverter_1"]
         assert inverter[AlphaESSNames.registerKey] == "**REDACTED**"
         assert inverter[AlphaESSNames.password] == "**REDACTED**"
+        assert inverter[AlphaESSNames.wifiMask] == "**REDACTED**"
+        assert inverter[AlphaESSNames.apn] == "**REDACTED**"
         assert inverter[AlphaESSNames.TotalLoad] == 5.0
         assert "AL_SERIAL" not in result["data"]
         assert result["coordinator"]["inverter_count"] == 1

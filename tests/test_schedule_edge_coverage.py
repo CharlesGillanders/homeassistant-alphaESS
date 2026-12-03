@@ -1161,7 +1161,7 @@ class TestUpstreamPollingEdges:
             "Model": "SMILE5-INV"
         }
         coordinator._fetch_per_inverter_local_data = AsyncMock()
-        coordinator._async_resolve_unknown_periodic_read = AsyncMock()
+        coordinator._async_refresh_periodic_schedules = AsyncMock()
 
         data = await coordinator._async_update_data()
 

@@ -436,6 +436,7 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
         if self._key == AlphaESSNames.ButtonApplySchedule:
             return (
                 self._coordinator.cloud_available
+                and self._coordinator.schedule_writes_allowed(self._serial)
                 and self._coordinator.has_schedule_draft(self._serial)
                 and not self._coordinator.is_schedule_apply_in_progress(self._serial)
             )
