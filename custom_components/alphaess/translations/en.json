@@ -79,7 +79,7 @@
           "data_description": {
             "ip_address": "Local IP address for direct connection to the inverter",
             "disable_notifications": "Disable persistent notifications when charge/discharge commands are sent",
-            "control_profile": "Confirm the working mode in the AlphaESS app. Price-Based Control blocks Home Assistant battery writes. Choose backup reserve only for Self-Consumption with both timers off. Choose legacy scheduling only if you have confirmed the inverter follows the two fixed slots. Review this selection before changing modes in the app.",
+            "control_profile": "Match this selection to the working mode in the AlphaESS app. Price-Based Control and Self-Consumption Plus keep battery controls read-only in Home Assistant. Set the Plus charging window and daily cap in the app. Choose backup reserve for Self-Consumption with both timers off. Choose legacy scheduling only if the inverter follows the two fixed slots. Review this selection before changing modes in the app.",
             "confirm_unbind": "Check this box to unbind and remove this inverter from your AlphaESS account"
           }
         }
@@ -91,6 +91,7 @@
       "options": {
         "automatic": "Automatic (default)",
         "price_based": "Price-Based Control (read-only)",
+        "self_consumption_plus": "Self-Consumption Plus (read-only)",
         "self_consumption_reserve": "Self-Consumption backup reserve",
         "legacy_schedule_on_null": "Legacy two-slot scheduling when periodic data is empty"
       }

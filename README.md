@@ -96,12 +96,18 @@ Selecting a profile changes what Home Assistant can write on this inverter.
 | --- | --- |
 | **Automatic** (default) | Keep the existing scheduling behavior. If all five periodic fields are null, monitoring continues and timed controls stay unavailable. |
 | **Price-Based Control (read-only)** | Let the AlphaESS app manage the battery. Home Assistant blocks battery reserve and timed schedule changes, including service calls from existing automations, even when the cloud returns a populated schedule. |
+| **Self-Consumption Plus (read-only)** | Select this when the AlphaESS app shows Self-Consumption Plus, available on supported Australian systems. Set the daily grid-charging window and optional energy cap in the app. Home Assistant keeps monitoring and blocks schedule and backup reserve changes. |
 | **Self-Consumption backup reserve** | Use the app's Self-Consumption mode with both timed schedules disabled. The **Battery Backup Reserve** number and `alphaess.set_backup_reserve` change the legacy discharge cutoff. Timed schedule edits are disabled. |
 | **Legacy two-slot scheduling when periodic data is empty** | Use only after confirming the inverter follows the two legacy slots. An explicit five-null periodic read and complete legacy settings allow timed controls to use those slots. A populated legacy response alone cannot establish which settings the inverter follows. |
 
 Update the profile before switching modes in the AlphaESS app. A reserve
 or schedule write accepted by the legacy API can have different effects
 across inverter models. Verify the first change against the app.
+
+With Self-Consumption Plus, the battery can charge from solar and the grid
+during the configured window. It returns to ordinary Self-Consumption when
+the window ends or the daily grid-energy cap is reached. The public API does
+not document controls for this window or cap. [AlphaESS Self-Consumption Plus guide](https://docs.alphaess.com/apps/alphaess-app/resi/modes/self-consumption-plus.html)
 
 ### Editing schedules with Home Assistant entities
 

@@ -12,9 +12,11 @@ from custom_components.alphaess.const import (
     CONF_SERIAL_NUMBER,
     PROFILE_LEGACY_SCHEDULE_ON_NULL,
     PROFILE_PRICE_BASED,
+    PROFILE_SELF_CONSUMPTION_PLUS,
     SUBENTRY_TYPE_INVERTER,
 )
 from custom_components.alphaess.coordinator import ScheduleConflictError, ScheduleWriteError
+from custom_components.alphaess.enums import AlphaESSNames
 from custom_components.alphaess.sensorlist import CHARGE_DISCHARGE_TIMES
 from custom_components.alphaess.time import AlphaTime
 
@@ -71,14 +73,15 @@ async def test_removed_subentry_is_read_only_until_reload(system, mock_api):
 
 
 @pytest.mark.parametrize("rate_limited", [False, True])
-async def test_reconfigure_to_price_based_cancels_queued_write_and_retry(system, mock_api, rate_limited):
+@pytest.mark.parametrize("read_only_profile", [PROFILE_PRICE_BASED, PROFILE_SELF_CONSUMPTION_PLUS])
+async def test_reconfigure_to_read_only_cancels_queued_write_and_retry(system, mock_api, rate_limited, read_only_profile):
     schedule = _daily_schedule()
     mock_api.getTimeChargeBySn.return_value = schedule
     await system._async_update_data()
     system.set_periodic_enable_intent(SERIAL, grid_charge=1, ctr_dis=1)
 
     def change_profile(*args, **kwargs):
-        system.entry.subentries[SERIAL].data[CONF_CONTROL_PROFILE] = PROFILE_PRICE_BASED
+        system.entry.subentries[SERIAL].data[CONF_CONTROL_PROFILE] = read_only_profile
         if rate_limited:
             raise _api_error(6053)
         return schedule
@@ -140,28 +143,35 @@ async def test_discharge_draft_preserves_latest_other_settings(system, mock_api)
     mock_api.setTimeChargeBySn.assert_not_awaited()
 
 
-@pytest.mark.parametrize("periodic_available", [True, False])
-async def test_price_based_protects_existing_automations_with_any_schedule_backend(
-    system, mock_api, periodic_available
+@pytest.mark.parametrize("periodic_read", ["readable", "no_schedule_data", "unreadable"])
+@pytest.mark.parametrize("read_only_profile", [PROFILE_PRICE_BASED, PROFILE_SELF_CONSUMPTION_PLUS])
+async def test_read_only_profile_preserves_monitoring_and_protects_battery_settings(
+    system, mock_api, periodic_read, read_only_profile,
 ):
-    mock_api.getESSList.return_value = [{"sysSn": PRICE_BASED_SERIAL, "minv": "SMILE5-INV"}]
-    if periodic_available:
+    system.entry.subentries[SERIAL].data[CONF_CONTROL_PROFILE] = read_only_profile
+    if periodic_read == "readable":
         mock_api.getTimeChargeBySn.return_value = _daily_schedule()
-    else:
+    elif periodic_read == "unreadable":
         mock_api.getTimeChargeBySn.side_effect = _api_error(6017)
-    await system._async_update_data()
-
-    assert not _time_control(system, PRICE_BASED_SERIAL).available
-    assert not system.can_reset_schedule(PRICE_BASED_SERIAL)
-    assert not system.is_periodic_schedule_readable(PRICE_BASED_SERIAL)
+    data = await system._async_update_data()
+    assert data[SERIAL][AlphaESSNames.BatterySOC] == 50
+    assert data[SERIAL][AlphaESSNames.PeriodicScheduleRead] == periodic_read
+    diagnostics = system.diagnostics_schedule_snapshot()[SERIAL]
+    assert diagnostics["control_profile"] == read_only_profile
+    assert diagnostics["periodic_read"] == periodic_read
+    assert (diagnostics["periodic_snapshot"] is not None) == (periodic_read == "readable")
+    assert not diagnostics["capabilities"]["can_stage_schedule"]
+    assert not _time_control(system, SERIAL).available
+    assert not system.can_reset_schedule(SERIAL)
+    assert not system.is_periodic_schedule_readable(SERIAL)
     with pytest.raises(ScheduleWriteError, match="disables timed schedule"):
-        system.stage_schedule_change(PRICE_BASED_SERIAL, charge={"gridCharge": 1})
+        system.stage_schedule_change(SERIAL, charge={"gridCharge": 1})
     with pytest.raises(ScheduleWriteError):
-        await system.reset_config(PRICE_BASED_SERIAL)
+        await system.reset_config(SERIAL)
     with pytest.raises(ScheduleWriteError):
-        await system.async_write_discharge_config(PRICE_BASED_SERIAL, bat_use_cap=20)
+        await system.async_write_discharge_config(SERIAL, bat_use_cap=20)
     with pytest.raises(HomeAssistantError, match="Self-Consumption"):
-        await system.async_set_backup_reserve(PRICE_BASED_SERIAL, 20)
+        await system.async_set_backup_reserve(SERIAL, 20)
     _assert_no_schedule_posts(mock_api)
 
 

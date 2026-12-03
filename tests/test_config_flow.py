@@ -24,6 +24,7 @@ from custom_components.alphaess.const import (
     PROFILE_AUTOMATIC,
     PROFILE_LEGACY_SCHEDULE_ON_NULL,
     PROFILE_PRICE_BASED,
+    PROFILE_SELF_CONSUMPTION_PLUS,
     PROFILE_SELF_CONSUMPTION_RESERVE,
     SUBENTRY_TYPE_INVERTER,
 )
@@ -420,7 +421,8 @@ class TestSubentryReconfigureStep:
         entry.add_update_listener.assert_not_called()
 
     @pytest.mark.parametrize("selection", [
-        PROFILE_PRICE_BASED, PROFILE_SELF_CONSUMPTION_RESERVE, PROFILE_LEGACY_SCHEDULE_ON_NULL,
+        PROFILE_PRICE_BASED, PROFILE_SELF_CONSUMPTION_PLUS, PROFILE_SELF_CONSUMPTION_RESERVE,
+        PROFILE_LEGACY_SCHEDULE_ON_NULL,
     ])
     async def test_select_battery_controls(self, mock_hass, mock_api, selection):
         flow, entry, subentry = _make_reconfigure_flow(mock_hass, mock_api)
@@ -433,6 +435,9 @@ class TestSubentryReconfigureStep:
         assert update.kwargs["subentry"] is subentry
         assert update.kwargs["data"][CONF_CONTROL_PROFILE] == selection
         mock_hass.config_entries.async_schedule_reload.assert_called_once_with(entry.entry_id)
+        # Reopening the inverter form must preserve the saved choice.
+        reopened, _, _ = _make_reconfigure_flow(mock_hass, mock_api, subentry_data=update.kwargs["data"])
+        assert (await reopened.async_step_reconfigure())["data_schema"]({})[CONF_CONTROL_PROFILE] == selection
 
     async def test_save_empty_ip(self, mock_hass, mock_api):
         flow, entry, _ = _make_reconfigure_flow(

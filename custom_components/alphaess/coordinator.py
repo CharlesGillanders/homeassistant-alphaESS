@@ -30,6 +30,7 @@ from .const import (
     MIN_API_CALL_INTERVAL_SECONDS,
     PROFILE_AUTOMATIC,
     PROFILE_LEGACY_SCHEDULE_ON_NULL,
+    PROFILE_SELF_CONSUMPTION_PLUS,
     PROFILE_SELF_CONSUMPTION_RESERVE,
     RATE_LIMIT_CODE,
     SCAN_INTERVAL,
@@ -40,6 +41,10 @@ from .enums import AlphaESSNames
 
 _LOGGER = logging.getLogger(__name__)
 _TIMED_SCHEDULE_PROFILES = (PROFILE_AUTOMATIC, PROFILE_LEGACY_SCHEDULE_ON_NULL)
+_SELF_CONSUMPTION_PLUS_READ_ONLY = (
+    "The Self-Consumption Plus profile is read-only in Home Assistant "
+    "and disables timed schedule and backup reserve changes."
+)
 
 # --- Periodic (setTimeChargeBySn) schedule -----------------------------------
 # executeCycleType 0 = daily, 1 = weekly. Existing values are preserved. The
@@ -924,11 +929,13 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         return subentry.data.get(CONF_CONTROL_PROFILE, PROFILE_AUTOMATIC) if subentry else None
 
     def schedule_writes_allowed(self, serial: str) -> bool:
-        """Price-Based Control and reserve-only profiles keep timed schedules read-only."""
+        """Only the automatic and legacy schedule profiles allow timed writes."""
         return self.control_profile(serial) in _TIMED_SCHEDULE_PROFILES
 
     def _require_schedule_writes(self, serial: str) -> str:
         profile = self.control_profile(serial)
+        if profile == PROFILE_SELF_CONSUMPTION_PLUS:
+            raise ScheduleWriteError(_SELF_CONSUMPTION_PLUS_READ_ONLY)
         if profile not in _TIMED_SCHEDULE_PROFILES:
             raise ScheduleWriteError("The Battery controls selection for this inverter disables timed schedule changes")
         return profile
@@ -995,6 +1002,8 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             raise HomeAssistantError("Backup reserve must be a whole percentage from 10 to 100")
         async with self._schedule_locks.setdefault(serial, asyncio.Lock()):
             if not self.reserve_enabled(serial):
+                if self.control_profile(serial) == PROFILE_SELF_CONSUMPTION_PLUS:
+                    raise HomeAssistantError(_SELF_CONSUMPTION_PLUS_READ_ONLY)
                 raise HomeAssistantError("Select the Self-Consumption backup reserve profile for this inverter")
             self._backup_reserves.pop(serial, None)
             try:

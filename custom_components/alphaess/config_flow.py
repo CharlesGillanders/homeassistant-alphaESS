@@ -45,6 +45,7 @@ from .const import (
     PROFILE_AUTOMATIC,
     PROFILE_LEGACY_SCHEDULE_ON_NULL,
     PROFILE_PRICE_BASED,
+    PROFILE_SELF_CONSUMPTION_PLUS,
     PROFILE_SELF_CONSUMPTION_RESERVE,
     SUBENTRY_TYPE_INVERTER,
 )
@@ -497,7 +498,13 @@ class AlphaESSInverterSubentryFlowHandler(ConfigSubentryFlow):
             vol.Optional(
                 CONF_CONTROL_PROFILE, default=subentry.data.get(CONF_CONTROL_PROFILE, PROFILE_AUTOMATIC)
             ): SelectSelector(SelectSelectorConfig(
-                options=[PROFILE_AUTOMATIC, PROFILE_PRICE_BASED, PROFILE_SELF_CONSUMPTION_RESERVE, PROFILE_LEGACY_SCHEDULE_ON_NULL],
+                options=[
+                    PROFILE_AUTOMATIC,
+                    PROFILE_PRICE_BASED,
+                    PROFILE_SELF_CONSUMPTION_PLUS,
+                    PROFILE_SELF_CONSUMPTION_RESERVE,
+                    PROFILE_LEGACY_SCHEDULE_ON_NULL,
+                ],
                 translation_key="control_profile",
             )),
             vol.Optional("confirm_unbind", default=False): bool,
