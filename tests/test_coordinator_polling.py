@@ -1027,10 +1027,11 @@ class TestFallbackToLocal:
         data = await coordinator._fallback_to_local_data()
         assert SERIAL not in data
 
-    async def test_empty_local_payload_keeps_model(self, make_coordinator, mock_api):
+    @pytest.mark.parametrize("empty_response", [None, {"status": None, "device_info": None}])
+    async def test_empty_local_payload_keeps_model(self, make_coordinator, mock_api, empty_response):
         coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.5"})
         coordinator.data = {SERIAL: {"Model": "SMILE5-INV"}}
-        mock_api.getIPData.return_value = None
+        mock_api.getIPData.return_value = empty_response
 
         with pytest.raises(UpdateFailed):
             await coordinator._fallback_to_local_data()

@@ -610,6 +610,11 @@ address set, the integration also reads the dongle directly:
 - when the cloud API cannot be reached, the local sensors keep updating while
   the cloud sensors become unavailable.
 
+Ethernet and 4G status come from the dongle's live connection readings.
+If the dongle disables an interface in its network selector or supplies no reading for
+it, its status sensor is unavailable. The hardware and software versions on
+the local page identify the communications dongle.
+
 To set or change the address, for example after a DHCP change, select the
 pencil (**Reconfigure**) on the inverter's row under the AlphaESS entry and fill
 in **IP Address (optional)**. Clear the field, or enter `0`, to stop using it;

@@ -19,5 +19,5 @@
   "requirements": [
     "alphaessopenapi==0.0.21"
   ],
-  "version": "0.9.0"
+  "version": "0.9.1"
 }

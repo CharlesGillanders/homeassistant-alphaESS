@@ -240,14 +240,15 @@ class InverterDataParser:
 
     def parse_local_ip_data(self, local_ip_data: dict) -> dict[str, Any]:
         """Parse local IP system data."""
-        if not local_ip_data:
+        if not isinstance(local_ip_data, dict):
             return {}
+        # getIPData returns two independent results; either can be null.
+        status = local_ip_data.get("status")
+        device_info = local_ip_data.get("device_info")
+        status = status if isinstance(status, dict) else {}
+        device_info = device_info if isinstance(device_info, dict) else {}
 
-        status = local_ip_data.get("status", {})
-        device_info = local_ip_data.get("device_info", {})
-
-        return {
-            AlphaESSNames.localIP: local_ip_data.get("ip"),
+        data = {
             AlphaESSNames.deviceStatus: self.dp.safe_get(status, "devstatus"),
             AlphaESSNames.cloudConnectionStatus: self.dp.safe_get(status, "serverstatus"),
             AlphaESSNames.wifiStatus: self.dp.safe_get(status, "wifistatus"),
@@ -263,9 +264,17 @@ class InverterDataParser:
             AlphaESSNames.apn: self.dp.safe_get(device_info, "apn"),
             AlphaESSNames.username: self.dp.safe_get(device_info, "username"),
             AlphaESSNames.password: self.dp.safe_get(device_info, "password"),
-            AlphaESSNames.ethernetModule: self.dp.safe_get(device_info, "ethmoudle"),
-            AlphaESSNames.fourGModule: self.dp.safe_get(device_info, "g4moudle"),
+            # The logger's Local Info page uses these devinfo fields for module
+            # presence. Connection state comes from the corresponding status field.
+            AlphaESSNames.ethernetModule: self.dp.safe_get(status, "ethstatus")
+            if device_info.get("ethmoudle") in (None, 0, "0") else None,
+            AlphaESSNames.fourGModule: self.dp.safe_get(status, "g4status")
+            if device_info.get("g4moudle") in (None, 0, "0") else None,
         }
+        if not any(value is not None for value in data.values()):
+            return {}
+        data[AlphaESSNames.localIP] = local_ip_data.get("ip")
+        return data
 
     @staticmethod
     def parse_ev_status(payload: Any, ev_serial: str | None) -> int | None:
@@ -3309,16 +3318,12 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                     self.api.ipaddress = ip
                     local_ip_raw = await self.api.getIPData()
                     self._record_local_raw(serial, ip, local_ip_raw)
-                    if local_ip_raw:
-                        local_ip_data = {"ip": ip, **local_ip_raw}
-                        parsed = self.parser.parse_local_ip_data(local_ip_data)
-                        model = self.data.get(serial, {}).get("Model")
-                        self.data[serial] = {"Model": model, **parsed}
+                    parsed = self.parser.parse_local_ip_data({"ip": ip, **local_ip_raw}) if local_ip_raw else {}
+                    model = self.data.get(serial, {}).get("Model")
+                    self.data[serial] = {"Model": model, **parsed}
+                    if parsed:
                         any_success = True
                         _LOGGER.info("Cloud unavailable - using local data for %s from %s", serial, ip)
-                    else:
-                        model = self.data.get(serial, {}).get("Model")
-                        self.data[serial] = {"Model": model}
                 except Exception as error:
                     _LOGGER.warning("Local IP fetch failed for %s (%s): %s", serial, ip, error)
                     model = self.data.get(serial, {}).get("Model")

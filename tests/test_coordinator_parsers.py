@@ -238,8 +238,26 @@ class TestParseEvData:
 
 
 class TestParseLocalIpData:
-    def test_empty(self, parser):
-        assert parser.parse_local_ip_data({}) == {}
+    @pytest.mark.parametrize("raw", [None, {}, {"status": None, "device_info": None}, {"status": [], "device_info": ""}])
+    def test_empty(self, parser, raw):
+        assert parser.parse_local_ip_data(raw) == {}
+
+    @pytest.mark.parametrize("module", [0, "0", None])
+    def test_connection_codes_come_from_status(self, parser, module):
+        info = {} if module is None else {"ethmoudle": module, "g4moudle": module}
+        parsed = parser.parse_local_ip_data({"status": {"ethstatus": -1, "g4status": -3}, "device_info": info})
+        assert parsed[AlphaESSNames.ethernetModule] == -1
+        assert parsed[AlphaESSNames.fourGModule] == -3
+
+    def test_unsupported_modules_do_not_publish_connection_states(self, parser):
+        parsed = parser.parse_local_ip_data({
+            "status": {"serverstatus": 0, "wifistatus": 5, "ethstatus": 0, "g4status": 0},
+            "device_info": {"ethmoudle": -1, "g4moudle": -1},
+        })
+        assert parsed[AlphaESSNames.wifiStatus] == 5
+        assert parsed[AlphaESSNames.cloudConnectionStatus] == 0
+        assert parsed[AlphaESSNames.ethernetModule] is None
+        assert parsed[AlphaESSNames.fourGModule] is None
 
     def test_payload(self, parser):
         data = parser.parse_local_ip_data(
