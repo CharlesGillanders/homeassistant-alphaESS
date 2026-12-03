@@ -197,6 +197,30 @@ setbatterydischarge:
           min: 10
           max: 100
           unit_of_measurement: "%"
+set_backup_reserve:
+  name: Set Battery Backup Reserve
+  description: >
+    Update the battery reserve for an inverter configured for Self-Consumption
+    reserve control with timed charging and discharging disabled. The action
+    preserves discharge windows and checks the value returned by AlphaESS.
+    Verify the first change in the AlphaESS app. The legacy discharge update
+    endpoint is documented as allowing one update per 24 hours.
+  fields:
+    serial:
+      name: Inverter serial
+      required: true
+      selector:
+        text:
+    reserve:
+      name: Battery backup reserve
+      required: true
+      example: 20
+      selector:
+        number:
+          min: 10
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
 export_raw_snapshot:
   name: Export Raw Snapshot
   description: >

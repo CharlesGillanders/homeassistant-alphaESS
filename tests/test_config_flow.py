@@ -17,9 +17,14 @@ from custom_components.alphaess.config_flow import (
 )
 from custom_components.alphaess.const import (
     CONF_ASSUME_SCHEDULE_FLAGS,
+    CONF_CONTROL_PROFILE,
     CONF_DISABLE_NOTIFICATIONS,
     CONF_IP_ADDRESS,
     CONF_SERIAL_NUMBER,
+    PROFILE_AUTOMATIC,
+    PROFILE_LEGACY_SCHEDULE_ON_NULL,
+    PROFILE_PRICE_BASED,
+    PROFILE_SELF_CONSUMPTION_RESERVE,
     SUBENTRY_TYPE_INVERTER,
 )
 
@@ -407,11 +412,27 @@ class TestSubentryReconfigureStep:
             CONF_SERIAL_NUMBER: "AL999",
             CONF_IP_ADDRESS: "192.168.1.7",
             CONF_DISABLE_NOTIFICATIONS: False,
+            CONF_CONTROL_PROFILE: PROFILE_AUTOMATIC,
         }
         mock_hass.config_entries.async_schedule_reload.assert_called_once_with(
             entry.entry_id
         )
         entry.add_update_listener.assert_not_called()
+
+    @pytest.mark.parametrize("selection", [
+        PROFILE_PRICE_BASED, PROFILE_SELF_CONSUMPTION_RESERVE, PROFILE_LEGACY_SCHEDULE_ON_NULL,
+    ])
+    async def test_select_battery_controls(self, mock_hass, mock_api, selection):
+        flow, entry, subentry = _make_reconfigure_flow(mock_hass, mock_api)
+        form = await flow.async_step_reconfigure()
+        schema = form["data_schema"]
+        assert schema({})[CONF_CONTROL_PROFILE] == PROFILE_AUTOMATIC
+        await flow.async_step_reconfigure(schema({CONF_CONTROL_PROFILE: selection}))
+        update = mock_hass.config_entries.async_update_subentry.call_args
+        assert update.kwargs["entry"] is entry
+        assert update.kwargs["subentry"] is subentry
+        assert update.kwargs["data"][CONF_CONTROL_PROFILE] == selection
+        mock_hass.config_entries.async_schedule_reload.assert_called_once_with(entry.entry_id)
 
     async def test_save_empty_ip(self, mock_hass, mock_api):
         flow, entry, _ = _make_reconfigure_flow(

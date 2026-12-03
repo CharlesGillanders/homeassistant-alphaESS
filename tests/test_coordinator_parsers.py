@@ -206,6 +206,23 @@ class TestParsePowerData:
 
 
 class TestParseEvData:
+    @pytest.mark.parametrize(("payload", "expected"), [
+        ([{"evchargerStatus": 0}], 0),
+        ({"evchargerStatus": "3"}, 3),
+        ([None, {"evchargerSn": "EV123", "evchargerStatus": 4}], 4),
+        ([{"evchargerSn": "EV-other", "evchargerStatus": 3}], None),
+        ([{"evchargerStatus": 2}, {"evchargerStatus": 3}], None),
+        ([{"evchargerSn": "EV123", "evchargerStatus": 2},
+          {"evchargerSn": "EV123", "evchargerStatus": 3}], None),
+        ([], None),
+        (["bad row"], None),
+        ({"evchargerStatus": True}, None),
+        ({"evchargerStatus": "invalid"}, None),
+        ({}, None),
+    ])
+    def test_charger_status(self, parser, payload, expected):
+        assert parser.parse_ev_status(payload, "EV123") == expected
+
     def test_list_payload(self, parser):
         data = parser.parse_ev_data(
             [{"evchargerSn": "EV123", "evchargerModel": "SMILE-EVCT11"}],

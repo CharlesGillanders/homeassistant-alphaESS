@@ -630,9 +630,9 @@ class TestUnloadAndListener:
         mock_hass.config_entries.async_entries.return_value = [entry]
 
         assert await async_unload_entry(mock_hass, entry) is True
-        assert mock_hass.services.async_remove.call_count == 3
+        assert mock_hass.services.async_remove.call_count == 4
         removed = {call.args[1] for call in mock_hass.services.async_remove.call_args_list}
-        assert removed == {"setbatterycharge", "setbatterydischarge", "export_raw_snapshot"}
+        assert removed == {"setbatterycharge", "setbatterydischarge", "export_raw_snapshot", "set_backup_reserve"}
 
     async def test_unload_keeps_services_when_others_loaded(self, mock_hass):
         entry = FakeEntry(entry_id="one")
@@ -767,7 +767,7 @@ class TestAsyncSetupEntry:
             raise_on_error=True,
         )
         mock_hass.config_entries.async_forward_entry_setups.assert_awaited_once()
-        assert mock_hass.services.async_register.call_count == 3
+        assert mock_hass.services.async_register.call_count == 4
         export_registration = mock_hass.services.async_register.call_args_list[-1]
         assert export_registration.args[1] == "export_raw_snapshot"
         assert export_registration.kwargs["supports_response"] is SupportsResponse.ONLY

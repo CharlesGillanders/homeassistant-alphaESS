@@ -651,7 +651,10 @@ class TestFetchInverterData:
             {"evchargerSn": "EV1", "evchargerModel": "FIRST"},
             {"evchargerSn": "EV2", "evchargerModel": "SECOND"},
         ]
-        mock_api.getEvChargerStatusBySn.return_value = {"evchargerStatus": 1}
+        mock_api.getEvChargerStatusBySn.return_value = [
+            {"evchargerSn": "EV2", "evchargerStatus": 3},
+            {"evchargerSn": "EV1", "evchargerStatus": 1},
+        ]
         mock_api.getEvChargerCurrentsBySn.return_value = {"currentsetting": 8}
         caplog.set_level(logging.WARNING, logger=coordinator_module.__name__)
 
@@ -662,6 +665,8 @@ class TestFetchInverterData:
             assert data[SERIAL][AlphaESSNames.evchargersn] == "EV1"
             assert data[SERIAL][AlphaESSNames.evchargermodel] == "FIRST"
             assert data[SERIAL][AlphaESSNames.evchargercount] == 2
+            assert data[SERIAL][AlphaESSNames.evchargerstatus] == 1
+            assert data[SERIAL][AlphaESSNames.evchargerstatusraw] == 1
         assert mock_api.getEvChargerStatusBySn.await_count == 2
         assert all(
             call.args == (SERIAL, "EV1")
@@ -800,18 +805,20 @@ class TestAltPolling:
             serial_data[AlphaESSNames.evchargersn] = ev_sn
         coordinator.data = {SERIAL: serial_data}
 
-    async def test_fast_poll_power_energy_and_ev(self, make_coordinator, mock_api):
+    @pytest.mark.parametrize("status_response", [[{"evchargerStatus": 3}], {"evchargerStatus": 3}])
+    async def test_fast_poll_power_energy_and_ev(self, make_coordinator, mock_api, status_response):
         coordinator = make_coordinator(alt=True)
         self._prime_fast_mode(coordinator, ev_sn="EV123")
         mock_api.getLastPowerData.return_value = {"soc": 60}
         mock_api.getOneDateEnergyBySn.return_value = {"epv": 12.0}
-        mock_api.getEvChargerStatusBySn.return_value = {"evchargerStatus": 3}
+        mock_api.getEvChargerStatusBySn.return_value = status_response
 
         data = await coordinator._async_update_data()
         assert data[SERIAL][AlphaESSNames.LastPollType] == "fast"
         assert data[SERIAL][AlphaESSNames.BatterySOC] == 60
         assert data[SERIAL][AlphaESSNames.SolarProduction] == 12.0
         assert data[SERIAL][AlphaESSNames.evchargerstatus] == 3
+        assert data[SERIAL][AlphaESSNames.evchargerstatusraw] == 3
 
     async def test_fast_poll_skips_power_for_storion(self, make_coordinator, mock_api):
         coordinator = make_coordinator(alt=True)
@@ -830,15 +837,19 @@ class TestAltPolling:
         data = await coordinator._async_update_data()
         assert AlphaESSNames.BatterySOC not in data[SERIAL]
 
-    async def test_fast_poll_ev_status_empty(self, make_coordinator, mock_api):
+    @pytest.mark.parametrize("status_response", [None, [], [{"evchargerSn": "OTHER", "evchargerStatus": 3}]])
+    async def test_fast_poll_ev_status_unknown(self, make_coordinator, mock_api, status_response):
         coordinator = make_coordinator(alt=True)
         self._prime_fast_mode(coordinator, ev_sn="EV123")
+        coordinator.data[SERIAL][AlphaESSNames.evchargerstatus] = 3
+        coordinator.data[SERIAL][AlphaESSNames.evchargerstatusraw] = 3
         mock_api.getLastPowerData.return_value = None
         mock_api.getOneDateEnergyBySn.return_value = None
-        mock_api.getEvChargerStatusBySn.return_value = None
+        mock_api.getEvChargerStatusBySn.return_value = status_response
 
         data = await coordinator._async_update_data()
-        assert AlphaESSNames.evchargerstatus not in data[SERIAL]
+        assert data[SERIAL][AlphaESSNames.evchargerstatus] is None
+        assert data[SERIAL][AlphaESSNames.evchargerstatusraw] is None
 
     async def test_fast_poll_no_serials(self, make_coordinator, mock_api):
         coordinator = make_coordinator(alt=True)
@@ -1217,6 +1228,24 @@ class TestPollWithOpenDraft:
 
 class TestFirstPollResolvesMode:
     """The schedule mode is resolved inside the first poll, not one poll late."""
+
+    @pytest.mark.parametrize("alt", (False, True))
+    async def test_empty_periodic_schedule_is_probed_once_per_full_poll(
+        self, make_coordinator, mock_api, alt
+    ):
+        coordinator = make_coordinator(alt=alt)
+        _configure_success_api(mock_api)
+        mock_api.getTimeChargeBySn.return_value = dict.fromkeys((
+            "executeCycleType", "gridChargeCycle", "ctrDisCycle",
+            "chargeTimeList", "dischargeTimeList",
+        ))
+        for expected_calls in (1, 2):
+            coordinator._last_full_poll = None
+            result = await coordinator._async_update_data()
+            assert result[SERIAL][AlphaESSNames.PeriodicScheduleRead] == "no_schedule_data"
+            assert mock_api.getTimeChargeBySn.await_count == expected_calls
+        mock_api.getChargeConfigInfo.assert_not_awaited()
+        mock_api.getDisChargeConfigInfo.assert_not_awaited()
 
     async def test_first_poll_activates_backup_and_serves_schedule_entities(
         self, make_coordinator, mock_api

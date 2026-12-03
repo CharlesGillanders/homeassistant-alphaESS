@@ -9,6 +9,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import label_registry as lr
 
 from custom_components.alphaess import _resolve_entry_for_export, binary_sensor, button, number, sensor
 from custom_components.alphaess.const import (
@@ -104,6 +105,7 @@ async def native_registry(tmp_path):
         await dr.async_load(hass, load_empty=True)
         await er.async_load(hass, load_empty=True)
         await ar.async_load(hass, load_empty=True)
+        await lr.async_load(hass, load_empty=True)
         yield hass, entries
     finally:
         await hass.async_stop(force=True)
@@ -168,9 +170,11 @@ async def test_conversion_preserves_devices_entities_and_overrides_and_is_idempo
     charger = _legacy_charger(hass, entry)
     dev_reg, ent_reg = dr.async_get(hass), er.async_get(hass)
     area = ar.async_get(hass).async_create("Garage")
+    charger_label = lr.async_get(hass).async_create("Charger").label_id
+    energy_label = lr.async_get(hass).async_create("Energy").label_id
     charger = dev_reg.async_update_device(
         charger.id, name_by_user="My charger", area_id=area.id,
-        labels={"charger-label"}, disabled_by=dr.DeviceEntryDisabler.USER,
+        labels={charger_label}, disabled_by=dr.DeviceEntryDisabler.USER,
     )
     entity = ent_reg.async_get_or_create(
         "sensor", DOMAIN, "existing-charger-energy", config_entry=entry,
@@ -178,7 +182,8 @@ async def test_conversion_preserves_devices_entities_and_overrides_and_is_idempo
         disabled_by=er.RegistryEntryDisabler.USER,
     )
     entity = ent_reg.async_update_entity(
-        entity.entity_id, name="Car energy", area_id=area.id, labels={"energy-label"},
+        entity.entity_id, new_entity_id="sensor.my_car_energy", name="Car energy",
+        area_id=area.id, labels={energy_label},
     )
     entity = ent_reg.async_update_entity_options(entity.entity_id, "sensor", {"display_precision": 2})
     unattached = ent_reg.async_get_or_create(
@@ -203,7 +208,7 @@ async def test_conversion_preserves_devices_entities_and_overrides_and_is_idempo
     assert child.name == "EV Charger (SMILE-EVCT11)"
     assert child.name_by_user == "My charger"
     assert child.area_id == area.id
-    assert child.labels == {"charger-label"}
+    assert child.labels == {charger_label}
     assert child.disabled_by is dr.DeviceEntryDisabler.USER
     assert not {"manufacturer", "model", "serial_number", "via_device_id"}.intersection(child.dict_repr)
     retained = ent_reg.async_get(entity.entity_id)
@@ -214,7 +219,7 @@ async def test_conversion_preserves_devices_entities_and_overrides_and_is_idempo
     assert retained.config_subentry_id == "inverter"
     assert retained.name == "Car energy"
     assert retained.area_id == area.id
-    assert retained.labels == {"energy-label"}
+    assert retained.labels == {energy_label}
     assert retained.options == {"sensor": {"display_precision": 2}}
     assert retained.disabled_by is er.RegistryEntryDisabler.USER
     retained_unattached = ent_reg.async_get(unattached.entity_id)

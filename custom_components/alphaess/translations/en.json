@@ -69,18 +69,30 @@
         },
         "reconfigure": {
           "title": "Configure Inverter {serial_number}",
-          "description": "Configure local IP address and notification settings for inverter {serial_number}. To unbind this inverter from your account, check the unbind box.",
+          "description": "Configure Home Assistant controls and connection settings for inverter {serial_number}.",
           "data": {
             "ip_address": "IP Address (optional)",
             "disable_notifications": "Disable notifications on charge/discharge confirmation",
+            "control_profile": "Battery controls",
             "confirm_unbind": "Unbind inverter from account"
           },
           "data_description": {
             "ip_address": "Local IP address for direct connection to the inverter",
             "disable_notifications": "Disable persistent notifications when charge/discharge commands are sent",
+            "control_profile": "Confirm the working mode in the AlphaESS app. Price-Based Control blocks Home Assistant battery writes. Choose backup reserve only for Self-Consumption with both timers off. Choose legacy scheduling only if you have confirmed the inverter follows the two fixed slots. Review this selection before changing modes in the app.",
             "confirm_unbind": "Check this box to unbind and remove this inverter from your AlphaESS account"
           }
         }
+      }
+    }
+  },
+  "selector": {
+    "control_profile": {
+      "options": {
+        "automatic": "Automatic (default)",
+        "price_based": "Price-Based Control (read-only)",
+        "self_consumption_reserve": "Self-Consumption backup reserve",
+        "legacy_schedule_on_null": "Legacy two-slot scheduling when periodic data is empty"
       }
     }
   },

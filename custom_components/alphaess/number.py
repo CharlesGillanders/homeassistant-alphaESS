@@ -1,6 +1,7 @@
 import logging
 
 from homeassistant.components.number import ENTITY_ID_FORMAT, NumberEntity, NumberMode, RestoreNumber
+from homeassistant.const import PERCENTAGE, EntityCategory
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -64,6 +65,8 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
 
             number_entities: list[NumberEntity] = []
 
+            if coordinator.reserve_enabled(serial):
+                number_entities.append(AlphaBackupReserveNumber(coordinator, serial, entry, inverter_device_info))
             if model not in INVERTER_SETTING_BLACKLIST:
                 for description in full_number_supported_states:
                     number_entities.append(
@@ -256,6 +259,36 @@ class AlphaNumber(CoordinatorEntity, RestoreNumber):
     @property
     def icon(self):
         return self._icon
+
+
+class AlphaBackupReserveNumber(CoordinatorEntity, NumberEntity):
+    """The inverter's legacy reserve in owner-confirmed Self-Consumption mode."""
+
+    _attr_name = "Battery Backup Reserve"
+    _attr_icon = "mdi:battery-lock"
+    _attr_native_min_value = 10
+    _attr_native_max_value = 100
+    _attr_native_step = 1
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator, serial, entry, device_info):
+        super().__init__(coordinator)
+        self._serial = serial
+        self._attr_unique_id = f"{entry.entry_id}_{serial} - Battery Backup Reserve"
+        self._attr_device_info = device_info
+        self.entity_id = ENTITY_ID_FORMAT.format(default_object_id(serial, self._attr_name))
+
+    @property
+    def native_value(self) -> float | None:
+        return self.coordinator.backup_reserve_value(self._serial)
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.coordinator.cloud_available and self.native_value is not None
+
+    async def async_set_native_value(self, value: float) -> None:
+        await self.coordinator.async_set_backup_reserve(self._serial, value)
 
 
 class AlphaEVNumber(CoordinatorEntity, NumberEntity):

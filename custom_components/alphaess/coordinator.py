@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import math
+import re
 import time as time_mod
 from copy import deepcopy
 from datetime import timedelta
@@ -19,6 +20,7 @@ from alphaess.alphaess import AlphaESSApiError
 
 from .const import (
     AUTH_FAILURE_CODES,
+    CONF_CONTROL_PROFILE,
     CONF_SERIAL_NUMBER,
     DEFAULT_FAST_SCAN_INTERVAL_SECONDS,
     DOMAIN,
@@ -26,6 +28,9 @@ from .const import (
     LOWER_INVERTER_API_CALL_LIST,
     MAX_LOGGED_RESPONSE_CHARS,
     MIN_API_CALL_INTERVAL_SECONDS,
+    PROFILE_AUTOMATIC,
+    PROFILE_LEGACY_SCHEDULE_ON_NULL,
+    PROFILE_SELF_CONSUMPTION_RESERVE,
     RATE_LIMIT_CODE,
     SCAN_INTERVAL,
     SUBENTRY_TYPE_INVERTER,
@@ -34,6 +39,7 @@ from .currency import normalize_currency_unit
 from .enums import AlphaESSNames
 
 _LOGGER = logging.getLogger(__name__)
+_TIMED_SCHEDULE_PROFILES = (PROFILE_AUTOMATIC, PROFILE_LEGACY_SCHEDULE_ON_NULL)
 
 # --- Periodic (setTimeChargeBySn) schedule -----------------------------------
 # executeCycleType 0 = daily, 1 = weekly. Existing values are preserved. The
@@ -51,6 +57,16 @@ PERIODIC_MAX_CHARGE_LIMIT = 100
 PERIODIC_READ_OK = "readable"
 PERIODIC_READ_UNAVAILABLE = "unreadable"
 PERIODIC_READ_UNKNOWN = "unknown"
+PERIODIC_READ_EMPTY = "no_schedule_data"
+
+_PERIODIC_FIELDS = (
+    "executeCycleType", "gridChargeCycle", "ctrDisCycle",
+    "chargeTimeList", "dischargeTimeList",
+)
+_EMPTY_PERIODIC_MESSAGE = (
+    "AlphaESS returned no periodic schedule data. The active working mode "
+    "and its schedule settings cannot be determined from this response"
+)
 
 # "No operation permissions" — this system is not entitled to the periodic
 # endpoints. Documented as permanent, so it is worth caching rather than
@@ -72,6 +88,17 @@ RAW_UNRECORDED_ARGS = frozenset({"getVerificationCode", "bindSn", "unBindSn"})
 
 class ScheduleWriteError(HomeAssistantError):
     """Raised when a full-replacement schedule cannot be applied safely."""
+
+
+class _EmptyPeriodicSchedule(ScheduleWriteError):
+    """The cloud explicitly returned null for all five periodic fields."""
+
+
+def _is_empty_periodic_schedule(payload: Any) -> bool:
+    """Recognize explicit nulls without counting missing fields."""
+    return isinstance(payload, dict) and all(
+        key in payload and payload[key] is None for key in _PERIODIC_FIELDS
+    )
 
 
 class ScheduleConflictError(ScheduleWriteError):
@@ -235,6 +262,34 @@ class InverterDataParser:
             AlphaESSNames.fourGModule: self.dp.safe_get(device_info, "g4moudle"),
         }
 
+    @staticmethod
+    def parse_ev_status(payload: Any, ev_serial: str | None) -> int | None:
+        """Read the requested charger's status from a list or a legacy object."""
+        if isinstance(payload, list):
+            # The documented single-charger response can omit the serial.
+            # With multiple entries, only an explicit match identifies it.
+            if len(payload) > 1:
+                payload = [
+                    row for row in payload
+                    if isinstance(row, dict) and ev_serial and row.get("evchargerSn") == ev_serial
+                ]
+            if len(payload) != 1:
+                return None
+            payload = payload[0]
+
+        if not isinstance(payload, dict):
+            return None
+        reported_serial = payload.get("evchargerSn")
+        if reported_serial is not None and reported_serial != ev_serial:
+            return None
+        status = payload.get("evchargerStatus")
+        if isinstance(status, bool) or not isinstance(status, (int, str)):
+            return None
+        try:
+            return int(status)
+        except ValueError:
+            return None
+
     def parse_ev_data(
         self, ev_data: list[dict[str, Any]] | dict[str, Any] | None, invertor: dict
     ) -> dict[str, Any]:
@@ -244,15 +299,16 @@ class InverterDataParser:
 
         ev_count = len(ev_data) if isinstance(ev_data, list) else 1
         ev_data = ev_data[0] if isinstance(ev_data, list) else ev_data
-        ev_status = invertor.get("EVStatus", {})
+        ev_serial = self.dp.safe_get(ev_data, "evchargerSn")
+        status = self.parse_ev_status(invertor.get("EVStatus"), ev_serial)
         ev_current = invertor.get("EVCurrent", {})
 
         return {
-            AlphaESSNames.evchargersn: self.dp.safe_get(ev_data, "evchargerSn"),
+            AlphaESSNames.evchargersn: ev_serial,
             AlphaESSNames.evchargermodel: self.dp.safe_get(ev_data, "evchargerModel"),
             AlphaESSNames.evchargercount: ev_count,
-            AlphaESSNames.evchargerstatus: self.dp.safe_get(ev_status, "evchargerStatus"),
-            AlphaESSNames.evchargerstatusraw: self.dp.safe_get(ev_status, "evchargerStatus"),
+            AlphaESSNames.evchargerstatus: status,
+            AlphaESSNames.evchargerstatusraw: status,
             AlphaESSNames.evcurrentsetting: self.dp.safe_get(ev_current, "currentsetting"),
         }
 
@@ -503,17 +559,17 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         self.number_settings: dict[str, dict[str, float]] = {}
 
         # The periodic schedule API is the primary schedule store; keep its
-        # last-known-good snapshot per serial. Systems that AlphaESS answers
-        # 6017 for fall back to the legacy two-slot endpoints ("backup mode"),
-        # whose snapshots live in _legacy_schedules. A system is in exactly
-        # one mode; the stores are never mixed (issue #269).
+        # last-known-good snapshot per serial. Legacy and periodic snapshots
+        # remain separate even when a system changes stores (issue #269).
         self._periodic_schedules: dict[str, dict[str, Any]] = {}
         self._legacy_schedules: dict[str, dict[str, dict[str, Any]]] = {}
         self._periodic_overlaid_serials: set[str] = set()
 
         # Periodic schedule (getTimeChargeBySn) readability per serial.
-        # Missing = not yet determined, True/False = known answer.
-        self._periodic_readable: dict[str, bool] = {}
+        # Missing = inconclusive, None = an explicit five-null response,
+        # True = a usable schedule, False = read permission denied (6017).
+        self._periodic_readable: dict[str, bool | None] = {}
+        self._periodic_read_warnings: dict[str, str] = {}
 
         # gridChargeCycle/ctrDisCycle are write-only. getTimeChargeBySn answers
         # 0 for both whatever the inverter is doing, while setTimeChargeBySn
@@ -554,6 +610,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         # Serialise every schedule read/modify/write transaction across time,
         # number, switch, button and service platforms.
         self._schedule_locks: dict[str, asyncio.Lock] = {}
+        self._backup_reserves: dict[str, float] = {}
 
         # Serials whose periodic *write* came back 6017. Unlike the read, this
         # is the endpoint we actually care about answering for itself, so once
@@ -607,7 +664,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             return text
         return f"{text[:MAX_LOGGED_RESPONSE_CHARS]}... [{len(text)} chars]"
 
-    async def _call_cloud_api(self, method, *args, **kwargs) -> Any:
+    async def _call_cloud_api(self, method, *args, expected_profile: str | None = None, **kwargs) -> Any:
         """Call one OpenAPI endpoint after the currently required interval.
 
         With debug logging on, every request and every response is written out.
@@ -617,6 +674,11 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         the export_raw_snapshot service can hand over the same evidence
         without a log.
         """
+        def check_write_profile() -> None:
+            # Both the request lock and a 6053 retry can outlast an inverter reconfiguration.
+            if expected_profile is not None and self.control_profile(kwargs["sysSn"]) != expected_profile:
+                raise ScheduleConflictError("Battery controls changed while waiting to write to AlphaESS")
+
         tracing = _LOGGER.isEnabledFor(logging.DEBUG)
         call = self._describe_call(method, args, kwargs) if tracing else ""
         waited = 0.0
@@ -630,6 +692,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                     await asyncio.sleep(remaining)
             # Only read the clock when the answer will be used: tests and
             # production alike should not pay for tracing that is switched off.
+            check_write_profile()
             started = time_mod.monotonic() if tracing else 0.0
             try:
                 result = await method(*args, **kwargs)
@@ -652,6 +715,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                         "dropping to %ss spacing", self.throttle_multiplier,
                     )
                     await asyncio.sleep(self.throttle_multiplier)
+                    check_write_profile()
                     try:
                         retried = await method(*args, **kwargs)
                     except AlphaESSApiError as retry_err:
@@ -820,6 +884,8 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 self._periodic_schedules,
                 self._legacy_schedules,
                 self._periodic_readable,
+                self._periodic_read_warnings,
+                self._schedule_state_logged,
                 self._schedule_drafts,
                 self._schedule_draft_dirty,
                 self._schedule_draft_base_periodic,
@@ -829,6 +895,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 self._periodic_enable_intent,
                 self._periodic_enable_sent,
                 self.number_settings,
+                self._backup_reserves,
                 self._inverter_error_count,
                 self.last_charge_update,
                 self.last_discharge_update,
@@ -846,6 +913,124 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
     def get_inverter_subentry_id(self, serial: str) -> str | None:
         """Get the subentry ID for an inverter by its serial number."""
         return self._inverter_subentry_map.get(serial)
+
+    def control_profile(self, serial: str) -> str | None:
+        """Return the owner's control selection for this inverter."""
+        subentry_id = self.get_inverter_subentry_id(serial)
+        if subentry_id is None:
+            return PROFILE_AUTOMATIC
+        # A removed subentry can still have an in-flight poll while HA reloads.
+        subentry = self.entry.subentries.get(subentry_id)
+        return subentry.data.get(CONF_CONTROL_PROFILE, PROFILE_AUTOMATIC) if subentry else None
+
+    def schedule_writes_allowed(self, serial: str) -> bool:
+        """Price-Based Control and reserve-only profiles keep timed schedules read-only."""
+        return self.control_profile(serial) in _TIMED_SCHEDULE_PROFILES
+
+    def _require_schedule_writes(self, serial: str) -> str:
+        profile = self.control_profile(serial)
+        if profile not in _TIMED_SCHEDULE_PROFILES:
+            raise ScheduleWriteError("The Battery controls selection for this inverter disables timed schedule changes")
+        return profile
+
+    def reserve_enabled(self, serial: str) -> bool:
+        """The owner confirms Self-Consumption separately for each inverter."""
+        return self.control_profile(serial) == PROFILE_SELF_CONSUMPTION_RESERVE
+
+    def _reserve_allows_periodic(self, serial: str, payload: Any) -> bool:
+        """Recognise an empty schedule or valid disabled placeholder periods."""
+        if _is_empty_periodic_schedule(payload):
+            return True
+        if not isinstance(payload, dict) or not all(
+            type(payload.get(key)) is int and payload[key] == 0
+            for key in ("gridChargeCycle", "ctrDisCycle")
+        ):
+            return False
+        # Some systems answer 0/0 even while timed operation is active.
+        # A known enabled switch vetoes the request; a saved zero never grants it.
+        if any(
+            1 in state.get(serial, {}).values()
+            for state in (self._periodic_enable_sent, self._periodic_enable_intent)
+        ):
+            return False
+        try:
+            schedule = self._normalise_periodic_schedule(payload)
+            self._validate_periodic_periods(schedule, require_both_sides=False)
+        except ScheduleWriteError:
+            return False
+        for period in schedule["chargeTimeList"] + schedule["dischargeTimeList"]:
+            if not all(
+                re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", str(period[key]))
+                for key in ("beginTime", "endTime")
+            ):
+                return False
+            if schedule["executeCycleType"] == 1:
+                days = period["weeks"]
+                if not isinstance(days, list) or not all(type(day) is int and 1 <= day <= 7 for day in days):
+                    return False
+        return True
+
+    def backup_reserve_value(self, serial: str) -> float | None:
+        """Return the latest verified legacy value when the schedule permits it."""
+        read = self._raw_responses.get(serial, {}).get("getTimeChargeBySn", {})
+        if read.get("error", {}).get("code") == PERIODIC_NOT_ENTITLED or (
+            self._reserve_allows_periodic(serial, read.get("response"))
+        ):
+            return self._backup_reserves.get(serial)
+        return None
+
+    @staticmethod
+    def _reserve_discharge_config(charge: Any, discharge: Any) -> dict[str, Any]:
+        """Require both legacy schedules off and a reproducible discharge payload."""
+        if not isinstance(charge, dict) or type(charge.get("gridCharge")) is not int or charge["gridCharge"] != 0:
+            raise HomeAssistantError("Backup reserve requires disabled timed charging")
+        config = AlphaESSDataUpdateCoordinator._normalise_legacy_side("discharge", discharge, validate_values=True)
+        if config["ctrDis"] != 0:
+            raise HomeAssistantError("Backup reserve requires disabled timed discharging")
+        return config
+
+    async def async_set_backup_reserve(self, serial: str, value: float) -> None:
+        """Update only batUseCap and verify the complete discharge readback."""
+        if type(value) not in (int, float) or not 10 <= value <= 100 or int(value) != value:
+            raise HomeAssistantError("Backup reserve must be a whole percentage from 10 to 100")
+        async with self._schedule_locks.setdefault(serial, asyncio.Lock()):
+            if not self.reserve_enabled(serial):
+                raise HomeAssistantError("Select the Self-Consumption backup reserve profile for this inverter")
+            self._backup_reserves.pop(serial, None)
+            try:
+                try:
+                    periodic = await self._call_cloud_api(self.api.getTimeChargeBySn, serial)
+                except AlphaESSApiError as err:
+                    if err.code != PERIODIC_NOT_ENTITLED:
+                        raise
+                else:
+                    if not self._reserve_allows_periodic(serial, periodic):
+                        raise HomeAssistantError(
+                            "Backup reserve requires disabled timed schedules and a complete periodic API response. "
+                            "If Home Assistant previously enabled a schedule, confirm both schedules should be off, "
+                            "select the Automatic profile, turn off both schedule switches and apply. Reconfirm "
+                            "Self-Consumption in the AlphaESS app before reselecting the reserve profile"
+                        )
+                charge = await self._call_cloud_api(self.api.getChargeConfigInfo, serial)
+                discharge = await self._call_cloud_api(self.api.getDisChargeConfigInfo, serial)
+                current = self._reserve_discharge_config(charge, discharge)
+                proposed = {**current, "batUseCap": int(value)}
+                if current != proposed:
+                    if not self.reserve_enabled(serial):
+                        raise HomeAssistantError("The inverter control profile changed while reading its reserve")
+                    self._mark_schedule_write(serial)
+                    await self._async_write_legacy_discharge(serial, proposed, PROFILE_SELF_CONSUMPTION_RESERVE)
+                    readback = await self._call_cloud_api(self.api.getDisChargeConfigInfo, serial)
+                    current = self._reserve_discharge_config(charge, readback)
+                self._backup_reserves[serial] = current["batUseCap"]
+                if current != proposed:
+                    raise HomeAssistantError("The AlphaESS discharge settings readback differs from the requested backup reserve or saved windows. Check the app before retrying")
+            except HomeAssistantError:
+                raise
+            except Exception as err:
+                raise HomeAssistantError(f"AlphaESS could not confirm the backup reserve for {serial}: {err}") from err
+            finally:
+                self.async_update_listeners()
 
     def set_number_setting(self, serial: str, key: str, value: float) -> None:
         """Store a per-inverter number setting (e.g. batUseCap/batHighCap)."""
@@ -1020,10 +1205,9 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
     #
     # The periodic schedule API (getTimeChargeBySn / setTimeChargeBySn) is
     # the PRIMARY and preferred schedule store: it is what the AlphaESS app
-    # manages on the new backend. The legacy two-slot endpoints remain only
-    # as a BACKUP for systems whose developer account AlphaESS answers 6017
-    # for on the periodic read — until the permission is granted, they are
-    # the only control surface those systems have.
+    # manages on the new backend. A read-side 6017 selects the legacy stores.
+    # An owner can also select them for one inverter when the periodic read
+    # returns five null fields and both legacy configurations are complete.
     #
     # A system is in exactly one mode. Periodic mode never reads or writes
     # the legacy stores; backup mode never builds state from the periodic
@@ -1033,18 +1217,25 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
     # round-trips legacy writes but may not act on the discharge store.
     # ------------------------------------------------------------------
 
-    def is_legacy_backup_active(self, serial: str) -> bool:
-        """Return whether this system runs on the legacy backup endpoints.
-
-        Only a definitive 6017 on the periodic READ selects backup mode. A
-        write-denied system (read works, write 6017) stays fail-closed: the
-        app-facing periodic store governs its inverter, so backup writes
-        could only diverge from it.
-        """
+    def _should_read_legacy_schedule(self, serial: str) -> bool:
+        """Select legacy GETs on a read-side 6017 or an explicit null override."""
+        if serial in self._periodic_write_denied:
+            return False
+        if self._periodic_readable.get(serial) is False:
+            return True
         return (
-            self._periodic_readable.get(serial) is False
-            and serial not in self._periodic_write_denied
+            self.control_profile(serial) == PROFILE_LEGACY_SCHEDULE_ON_NULL
+            and self.get_periodic_read_state(serial) == PERIODIC_READ_EMPTY
         )
+
+    def is_legacy_backup_active(self, serial: str) -> bool:
+        """The null override requires complete, independently read legacy settings."""
+        if not self._should_read_legacy_schedule(serial):
+            return False
+        if self._periodic_readable.get(serial) is False:
+            return True
+        cached = self._legacy_schedules.get(serial, {})
+        return "charge" in cached and "discharge" in cached
 
     @staticmethod
     def _legacy_state_from_data(
@@ -1074,7 +1265,9 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         return state
 
     @staticmethod
-    def _normalise_legacy_side(side: str, payload: Any) -> dict[str, Any]:
+    def _normalise_legacy_side(
+        side: str, payload: Any, *, validate_values: bool = False
+    ) -> dict[str, Any]:
         """Validate one full legacy GET response without inventing defaults."""
         fields = {
             "charge": (
@@ -1097,6 +1290,18 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 f"Cannot update the {side} schedule without resetting unknown fields; "
                 f"the API omitted {', '.join(missing)}"
             )
+        if validate_values:
+            soc_key, flag_key, *time_keys = fields
+            soc, flag = payload[soc_key], payload[flag_key]
+            if type(soc) not in (int, float) or not 0 <= soc <= 100:
+                raise ScheduleWriteError(f"AlphaESS returned an invalid {side} SOC for {soc_key}")
+            if type(flag) is not int or flag not in (0, 1):
+                raise ScheduleWriteError(f"AlphaESS returned an invalid {side} flag for {flag_key}")
+            for key in time_keys:
+                if not isinstance(payload[key], str) or not re.fullmatch(
+                    r"(?:[01]\d|2[0-3]):(?:00|15|30|45)", payload[key]
+                ):
+                    raise ScheduleWriteError(f"AlphaESS returned an invalid {side} time for {key}")
         return {key: payload[key] for key in fields}
 
     def _cache_legacy_state(
@@ -1122,6 +1327,8 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             # Fresh legacy data has replaced any lingering periodic
             # projection from before a 6017 transition.
             self._periodic_overlaid_serials.discard(serial)
+        elif self.get_periodic_read_state(serial) == PERIODIC_READ_EMPTY:
+            self._legacy_schedules.pop(serial, None)
 
     def _mark_schedule_write(self, serial: str) -> None:
         """Invalidate legacy snapshots older than a write attempt."""
@@ -1129,10 +1336,11 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             self._schedule_write_revisions.get(serial, 0) + 1
         )
 
-    async def _async_write_legacy_charge(self, serial: str, charge: dict[str, Any]) -> None:
+    async def _async_write_legacy_charge(self, serial: str, charge: dict[str, Any], profile: str) -> None:
         """Write the two-slot charge config via updateChargeConfigInfo."""
         result = await self._call_cloud_api(
             self.api.updateChargeConfigInfo,
+            expected_profile=profile,
             sysSn=serial,
             batHighCap=charge["batHighCap"],
             gridCharge=charge["gridCharge"],
@@ -1143,10 +1351,11 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         )
         _LOGGER.info("Updated charge config for %s: %s - Result: %s", serial, charge, result)
 
-    async def _async_write_legacy_discharge(self, serial: str, discharge: dict[str, Any]) -> None:
+    async def _async_write_legacy_discharge(self, serial: str, discharge: dict[str, Any], profile: str) -> None:
         """Write the two-slot discharge config via updateDisChargeConfigInfo."""
         result = await self._call_cloud_api(
             self.api.updateDisChargeConfigInfo,
+            expected_profile=profile,
             sysSn=serial,
             batUseCap=discharge["batUseCap"],
             ctrDis=discharge["ctrDis"],
@@ -1247,11 +1456,13 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         self, serial: str
     ) -> dict[str, dict[str, Any]]:
         """Return the latest committed periodic or legacy schedule view."""
-        if self._has_periodic_schedule_snapshot(serial):
+        if self.has_periodic_schedule_snapshot(serial):
             self._periodic_overlaid_serials.add(serial)
             return self._state_from_periodic(serial, self._periodic_schedules[serial])
         if self.is_legacy_backup_active(serial):
             cached = self._legacy_schedules.get(serial, {})
+            if self.get_periodic_read_state(serial) == PERIODIC_READ_EMPTY:
+                return deepcopy(cached)
             if serial in self._periodic_overlaid_serials:
                 # The entity data may still hold a periodic projection after
                 # a 6017 transition; never reinterpret that as legacy values.
@@ -1330,7 +1541,15 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
     def _overlay_schedule_view(self, serial: str, data: dict[str, Any]) -> None:
         """Keep drafts/periodic state from being reset by a stale legacy poll."""
         try:
-            state = self._schedule_entity_state(serial)
+            if (
+                (serial in self._schedule_draft_base_periodic and not self.has_periodic_schedule_snapshot(serial))
+                or (serial in self._schedule_draft_base_legacy and not self.is_legacy_backup_active(serial))
+            ):
+                # Keep the draft for conflict detection or discard. Display
+                # the fresh store when it is different from the draft's base.
+                state = self._committed_schedule_entity_state(serial)
+            else:
+                state = self._schedule_entity_state(serial)
         except ScheduleWriteError:
             return
         self._put_schedule_state(data, state)
@@ -1378,6 +1597,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         if serial not in self.data:
             return
         self._overlay_schedule_view(serial, self.data[serial])
+        self.data[serial][AlphaESSNames.PeriodicScheduleRead] = self.get_periodic_read_state(serial)
         self._note_schedule_surface(serial)
         self.async_set_updated_data({key: dict(value) for key, value in self.data.items()})
 
@@ -1391,8 +1611,11 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         """Stage entity edits; no remote replacement occurs until Apply."""
         if not charge and not discharge:
             return
+        self._require_schedule_writes(serial)
         readable = self._periodic_readable.get(serial)
-        if readable is None:
+        if readable is None and not self.is_legacy_backup_active(serial):
+            if serial in self._periodic_readable:
+                raise ScheduleWriteError(_EMPTY_PERIODIC_MESSAGE)
             raise ScheduleWriteError(
                 "Cannot stage schedule changes until AlphaESS confirms whether the "
                 "periodic schedule can be read"
@@ -1410,7 +1633,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 "has been read"
             )
         power_fields = {"chargePower1", "chargePower2"}
-        if readable is False and any(
+        if readable is not True and any(
             changes and power_fields.intersection(changes)
             for changes in (charge, discharge)
         ):
@@ -1496,7 +1719,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         """Return whether this inverter has a remote Apply transaction in flight."""
         return serial in self._schedule_apply_in_progress
 
-    def _has_periodic_schedule_snapshot(self, serial: str) -> bool:
+    def has_periodic_schedule_snapshot(self, serial: str) -> bool:
         """Return whether a complete periodic schedule has been read."""
         return (
             self._periodic_readable.get(serial) is True
@@ -1506,18 +1729,18 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
     def is_periodic_schedule_readable(self, serial: str) -> bool:
         """Return whether per-period fields can be read and written safely."""
         return (
-            self._has_periodic_schedule_snapshot(serial)
+            self.schedule_writes_allowed(serial)
+            and self.has_periodic_schedule_snapshot(serial)
             and serial not in self._periodic_write_denied
         )
 
     def can_stage_schedule(self, serial: str) -> bool:
         """Return whether schedule edits have a live, known base.
 
-        Primary mode needs the periodic schedule readable, writable and
-        cached. Backup mode (definitive 6017) needs a complete legacy
-        snapshot instead.
+        Periodic mode needs a readable, writable resource. The legacy
+        backup and explicit legacy override need complete legacy snapshots.
         """
-        if serial not in self.data:
+        if serial not in self.data or not self.schedule_writes_allowed(serial):
             return False
         if self.is_periodic_schedule_readable(serial):
             return True
@@ -1590,7 +1813,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
 
     def _recorded_enable_flags(self, serial: str) -> tuple[int, int] | None:
         """Return the recorded flags, without inferring inverter mode."""
-        if self._has_periodic_schedule_snapshot(serial):
+        if self.has_periodic_schedule_snapshot(serial):
             intent = self._periodic_enable_intent.get(serial) or {}
             grid, dis = intent.get("gridChargeCycle"), intent.get("ctrDisCycle")
             if grid is None or dis is None:
@@ -1612,7 +1835,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
 
     def recorded_schedule_flag(self, serial: str, key: str) -> int | None:
         """Return one recorded enable flag for persisted entity attributes."""
-        if self._has_periodic_schedule_snapshot(serial):
+        if self.has_periodic_schedule_snapshot(serial):
             intent_key = {
                 "gridCharge": "gridChargeCycle",
                 "ctrDis": "ctrDisCycle",
@@ -1638,7 +1861,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         rejects empty period lists. Reporting this lets the button become
         unavailable instead of failing on every press.
         """
-        return self.is_legacy_backup_active(serial)
+        return self.schedule_writes_allowed(serial) and self.is_legacy_backup_active(serial)
 
     def discard_schedule_draft(self, serial: str) -> None:
         """Discard local entity edits and restore the latest remote view."""
@@ -1768,80 +1991,98 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             overrides["ctrDis"] = ctr_dis
         await self._safe_async_apply_schedule(serial, discharge=overrides)
 
-    async def _async_resolve_unknown_periodic_read(self) -> None:
-        """Retry the periodic read for any inverter still undecided.
-
-        The setup read can come back inconclusive if the cloud hiccups, which
-        would otherwise leave the diagnostic sensor reading "unknown" forever.
-        Readable schedules are refreshed on each full poll so changes made in
-        the AlphaESS app are not overwritten from a setup-time cache. Permanent
-        6017 rejections are the only results not retried.
-        """
-        for serial in list(self.data):
+    async def _async_refresh_periodic_schedules(self, units: list[dict]) -> None:
+        """Read exactly once per inverter per full poll, except cached 6017s."""
+        for unit in units:
+            serial = unit["sysSn"]
             if self._periodic_readable.get(serial) is not False:
                 await self.async_probe_periodic_readable(serial)
+
+    def _remove_schedule_view(self, serial: str, state: dict[str, dict[str, Any]]) -> None:
+        """Remove the expired projection without disturbing telemetry."""
+        if serial in self.data:
+            fields: dict[str, Any] = {}
+            self._put_schedule_state(fields, state)
+            for key in fields:
+                self.data[serial].pop(key, None)
+
+    def _leave_empty_periodic_state(self, serial: str) -> None:
+        """Expire a five-null result and any legacy authority derived from it."""
+        if self.get_periodic_read_state(serial) == PERIODIC_READ_EMPTY:
+            self._periodic_readable.pop(serial, None)
+            self._expire_legacy_override(serial)
+            self._periodic_read_warnings.pop(serial, None)
+
+    def _expire_legacy_override(self, serial: str) -> None:
+        """Invalidate the confirmed legacy baseline and its displayed fields."""
+        legacy = self._legacy_schedules.pop(serial, {})
+        if "charge" in legacy and "discharge" in legacy:
+            self._remove_schedule_view(serial, legacy)
+
+    async def _read_current_periodic_schedule(self, serial: str) -> dict[str, Any]:
+        """Use the same fresh response to select the store in polls and writes."""
+        try:
+            payload = await self._call_cloud_api(self.api.getTimeChargeBySn, serial)
+        except AlphaESSApiError as err:
+            self._leave_empty_periodic_state(serial)
+            if err.code == PERIODIC_NOT_ENTITLED:
+                self._periodic_readable[serial] = False
+                self._periodic_schedules.pop(serial, None)
+                self._periodic_read_warnings.pop(serial, None)
+            raise
+        except Exception:
+            self._leave_empty_periodic_state(serial)
+            raise
+
+        if _is_empty_periodic_schedule(payload):
+            previous = self._periodic_schedules.pop(serial, None)
+            self._periodic_readable[serial] = None
+            if previous is not None:
+                self._remove_schedule_view(serial, self._state_from_periodic(serial, previous))
+            self._periodic_enable_sent.pop(serial, None)
+            self._periodic_enable_intent.pop(serial, None)
+            raise _EmptyPeriodicSchedule(_EMPTY_PERIODIC_MESSAGE)
+
+        self._leave_empty_periodic_state(serial)
+        if payload is None:
+            raise ScheduleWriteError("The periodic schedule returned no data")
+        schedule = self._normalise_periodic_schedule(payload)
+        self._periodic_readable[serial] = True
+        self._periodic_schedules[serial] = schedule
+        self._periodic_read_warnings.pop(serial, None)
+        return schedule
+
+    def _note_periodic_read_error(self, serial: str, error: ScheduleWriteError) -> None:
+        """Report one warning for each distinct condition on this inverter."""
+        reason = str(error)
+        if self._periodic_read_warnings.get(serial) != reason:
+            self._periodic_read_warnings[serial] = reason
+            if isinstance(error, _EmptyPeriodicSchedule):
+                _LOGGER.warning("No periodic schedule data for %s: the cloud returned five null fields", serial)
+            else:
+                _LOGGER.warning("Periodic schedule for %s is not safely writable: %s", serial, reason)
 
     async def async_probe_periodic_readable(self, serial: str) -> bool | None:
         """Serialise a periodic refresh with schedule write transactions."""
         lock = self._schedule_locks.setdefault(serial, asyncio.Lock())
         async with lock:
-            return await self._async_probe_periodic_readable_locked(serial)
+            try:
+                await self._read_current_periodic_schedule(serial)
+            except AlphaESSApiError as err:
+                if err.code in AUTH_FAILURE_CODES:
+                    raise ConfigEntryAuthFailed(f"AlphaESS credentials rejected: {err}") from err
+                _LOGGER.debug("Periodic schedule read for %s: %s", serial, describe_api_error(err))
+                return False if err.code == PERIODIC_NOT_ENTITLED else None
+            except ScheduleWriteError as err:
+                self._note_periodic_read_error(serial, err)
+                return None
+            except Exception as err:
+                _LOGGER.debug("Periodic schedule probe failed for %s: %s", serial, err)
+                return None
 
-    async def _async_probe_periodic_readable_locked(
-        self, serial: str
-    ) -> bool | None:
-        """Read and retain the complete periodic schedule for diagnostics/writes.
-
-        A partial update is allowed only when this full-replacement resource
-        can be read first. A definitive 6017 means this system has no schedule
-        surface at all (the legacy endpoints are retired); transient, empty or
-        malformed responses remain unknown and fail closed on writes.
-
-        Returns True/False once known and caches it. Returns None when the
-        answer could not be established (transport error), leaving the cache
-        untouched so it is retried later.
-        """
-        try:
-            payload = await self._call_cloud_api(self.api.getTimeChargeBySn, serial)
-        except asyncio.CancelledError:
-            raise
-        except AlphaESSApiError as err:
-            if err.code in AUTH_FAILURE_CODES:
-                raise ConfigEntryAuthFailed(
-                    f"AlphaESS credentials rejected: {err}"
-                ) from err
-            # The API answered and refused. 6017 means this system is not
-            # entitled to the feature, which will not change on a retry, so
-            # cache it. Anything else might, so leave the answer open.
-            if err.code == PERIODIC_NOT_ENTITLED:
-                _LOGGER.debug("Periodic schedule not readable for %s: %s",
-                              serial, describe_api_error(err))
-                self._periodic_readable[serial] = False
-                self._periodic_schedules.pop(serial, None)
-                return False
-            _LOGGER.debug("Periodic schedule read for %s failed with %s",
-                          serial, describe_api_error(err))
-            return None
-        except Exception as err:
-            _LOGGER.debug("Periodic schedule probe failed for %s: %s", serial, err)
-            return None
-
-        if payload is None:
-            _LOGGER.debug("Periodic schedule for %s returned no data", serial)
-            return None
-
-        try:
-            schedule = self._normalise_periodic_schedule(payload)
-        except ScheduleWriteError as err:
-            _LOGGER.warning("Periodic schedule for %s is not safely writable: %s", serial, err)
-            return None
-
-        self._periodic_readable[serial] = True
-        self._periodic_schedules[serial] = schedule
-        if serial in self.data:
-            self._overlay_schedule_view(serial, self.data[serial])
-        _LOGGER.debug("Periodic schedule API available for %s", serial)
-        return True
+            if serial in self.data:
+                self._overlay_schedule_view(serial, self.data[serial])
+            return True
 
     def _patch_periodic_schedule(
         self,
@@ -2016,9 +2257,15 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                     managed.append(period)
                 proposed[list_key] = managed + deepcopy(original[2:])
 
+        self._validate_periodic_periods(proposed, require_both_sides=True)
+        return proposed
+
+    @staticmethod
+    def _validate_periodic_periods(proposed: dict[str, Any], *, require_both_sides: bool) -> None:
+        """Validate periodic entries. Only the schedule POST requires nonempty lists."""
         for list_key in ("chargeTimeList", "dischargeTimeList"):
             periods = proposed[list_key]
-            if not periods:
+            if require_both_sides and not periods:
                 raise ScheduleWriteError(
                     "setTimeChargeBySn requires at least one charge period and one "
                     f"discharge period; {list_key} would be empty (it answers 6001 "
@@ -2074,11 +2321,10 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 # Home Assistant NumberEntity values arrive as floats. The
                 # upstream contract requires a JSON integer for chargePower.
                 period["chargePower"] = int(power)
-                if cycle_type == 1 and not period.get("weeks"):
+                if proposed["executeCycleType"] == 1 and not period.get("weeks"):
                     raise ScheduleWriteError(
                         f"Weekly {where} has no weekdays"
                     )
-        return proposed
 
     async def _safe_async_apply_schedule(
         self,
@@ -2123,49 +2369,51 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         now_window: bool = False,
     ) -> None:
         """Read, conflict-check and write the schedule while holding the lock."""
+        profile = self._require_schedule_writes(serial)
         periodic_current: dict[str, Any] | None = None
         periodic_error: Exception | None = None
-
+        was_periodic = self.has_periodic_schedule_snapshot(serial)
+        was_legacy_override = (
+            self.get_periodic_read_state(serial) == PERIODIC_READ_EMPTY
+            and self._should_read_legacy_schedule(serial)
+        )
         if (
             serial not in self._periodic_write_denied
             and self._periodic_readable.get(serial) is not False
         ):
             try:
-                payload = await self._call_cloud_api(
-                    self.api.getTimeChargeBySn, serial
-                )
-                if payload is None:
-                    raise ScheduleWriteError(
-                        "The periodic schedule returned no data, so nothing was changed"
-                    )
-                periodic_current = self._normalise_periodic_schedule(payload)
-                self._periodic_readable[serial] = True
-                self._periodic_schedules[serial] = deepcopy(periodic_current)
-            except asyncio.CancelledError:
-                raise
-            except AlphaESSApiError as err:
-                if err.code == PERIODIC_NOT_ENTITLED:
-                    self._periodic_readable[serial] = False
-                    self._periodic_schedules.pop(serial, None)
-                else:
-                    periodic_error = err
+                periodic_current = await self._read_current_periodic_schedule(serial)
+            except ScheduleWriteError as err:
+                self._note_periodic_read_error(serial, err)
+                periodic_error = err
             except Exception as err:
                 periodic_error = err
+            if was_legacy_override or isinstance(periodic_error, _EmptyPeriodicSchedule):
+                self._publish_schedule_view(serial)
 
         if periodic_current is None:
-            if self.is_legacy_backup_active(serial):
-                if expected_periodic is not None:
-                    raise ScheduleWriteError(
-                        "The periodic schedule used to open this draft is no "
-                        "longer available for this system; discard the draft "
-                        "and try again. Nothing was changed"
+            fresh_legacy_override = (
+                isinstance(periodic_error, _EmptyPeriodicSchedule)
+                and self._should_read_legacy_schedule(serial)
+            )
+            if fresh_legacy_override or (
+                self._periodic_readable.get(serial) is False
+                and self.is_legacy_backup_active(serial)
+            ):
+                if expected_periodic is not None or (fresh_legacy_override and was_periodic):
+                    raise ScheduleConflictError(
+                        "The periodic schedule is no longer available for this "
+                        "system. Discard any draft and review the legacy settings "
+                        "after the next poll. Nothing was changed"
                     )
                 await self._apply_legacy_backup_locked(
                     serial,
+                    profile=profile,
                     charge=charge,
                     discharge=discharge,
                     expected_legacy=expected_legacy,
                     clear_all=clear_all,
+                    require_both=fresh_legacy_override,
                 )
                 return
             if serial in self._periodic_write_denied:
@@ -2176,6 +2424,8 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                     "AlphaESS to enable the timed charge/discharge "
                     "permission. Nothing was changed"
                 )
+            if isinstance(periodic_error, _EmptyPeriodicSchedule):
+                raise periodic_error
             if expected_periodic is not None:
                 raise ScheduleWriteError(
                     "The periodic schedule used to open this draft can no longer "
@@ -2187,14 +2437,14 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 "nothing was changed"
             ) from periodic_error
 
-        if expected_legacy is not None:
+        if expected_legacy is not None or was_legacy_override:
             # The draft was opened against the backup stores, but the system
             # now answers on the periodic API. The base it was edited from
             # describes a different resource.
             raise ScheduleConflictError(
-                "The periodic schedule API became available after this draft "
-                "was opened on the legacy backup; discard the draft, review "
-                "the fresh values, and try again"
+                "The periodic schedule API became available after the legacy "
+                "schedule was selected. Discard any draft, review the fresh "
+                "values, and try again"
             )
         if clear_all:
             raise ScheduleWriteError(
@@ -2240,6 +2490,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         try:
             await self._call_cloud_api(
                 self.api.setTimeChargeBySn,
+                expected_profile=profile,
                 sysSn=serial,
                 executeCycleType=periodic_proposed["executeCycleType"],
                 chargeTimeList=periodic_proposed["chargeTimeList"],
@@ -2273,6 +2524,9 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 f"The periodic schedule for {serial} was not updated: "
                 f"{describe_api_error(err)}"
             ) from err
+        except ScheduleConflictError:
+            self._publish_schedule_view(serial)
+            raise
         except Exception as err:
             # The POST may have been stored before the response was lost.
             _LOGGER.warning("Periodic schedule write failed for %s: %s", serial, err)
@@ -2298,14 +2552,16 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         self,
         serial: str,
         *,
+        profile: str,
         charge: dict[str, Any] | None,
         discharge: dict[str, Any] | None,
         expected_legacy: dict[str, dict[str, Any]] | None,
         clear_all: bool,
+        require_both: bool = False,
     ) -> None:
         """Read-modify-write the legacy backup stores.
 
-        Reached only for systems whose periodic READ is definitively 6017.
+        The explicit legacy override requires fresh reads of both sides.
         Charge and discharge are two separate full-replacement stores here,
         so a two-sided change can partially fail; that surfaces as a
         SchedulePartialWriteError naming what already landed.
@@ -2337,17 +2593,20 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             ("charge", self.api.getChargeConfigInfo),
             ("discharge", self.api.getDisChargeConfigInfo),
         ):
-            if not legacy_changes[side]:
+            if not require_both and not legacy_changes[side]:
                 continue
             try:
                 legacy_current[side] = self._normalise_legacy_side(
-                    side, await self._call_cloud_api(method, serial)
+                    side, await self._call_cloud_api(method, serial), validate_values=require_both
                 )
             except asyncio.CancelledError:
                 raise
-            except ScheduleWriteError:
-                raise
             except Exception as err:
+                if require_both:
+                    self._expire_legacy_override(serial)
+                    self._publish_schedule_view(serial)
+                if isinstance(err, ScheduleWriteError):
+                    raise
                 raise ScheduleWriteError(
                     f"The full current legacy {side} configuration could not be "
                     f"read: {err}; nothing was changed"
@@ -2355,18 +2614,21 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
 
         if expected_legacy is not None:
             for side, current in legacy_current.items():
-                if current != expected_legacy.get(side):
+                if legacy_changes[side] and current != expected_legacy.get(side):
                     raise ScheduleConflictError(
                         f"The AlphaESS legacy {side} schedule changed after this "
                         "draft was opened. Discard the draft, review the fresh "
                         "values, and try again"
                     )
 
+        if require_both:
+            self._legacy_schedules[serial] = deepcopy(legacy_current)
         legacy_proposed = {
             side: self._normalise_legacy_side(
-                side, {**legacy_current[side], **legacy_changes[side]}
+                side, {**legacy_current[side], **legacy_changes[side]},
+                validate_values=require_both,
             )
-            for side in legacy_current
+            for side in legacy_current if legacy_changes[side]
         }
 
         satisfied: set[str] = set()
@@ -2388,9 +2650,9 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             try:
                 self._mark_schedule_write(serial)
                 if side == "charge":
-                    await self._async_write_legacy_charge(serial, legacy_proposed[side])
+                    await self._async_write_legacy_charge(serial, legacy_proposed[side], profile)
                 else:
-                    await self._async_write_legacy_discharge(serial, legacy_proposed[side])
+                    await self._async_write_legacy_discharge(serial, legacy_proposed[side], profile)
                 satisfied.add(side)
                 self._legacy_schedules.setdefault(serial, {})[side] = deepcopy(
                     legacy_proposed[side]
@@ -2399,7 +2661,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 raise
             except Exception as err:
                 errors[side] = err
-                if not isinstance(err, AlphaESSApiError):
+                if not isinstance(err, (AlphaESSApiError, ScheduleConflictError)):
                     outcome_unknown.add(side)
 
         self._publish_schedule_view(serial)
@@ -2474,14 +2736,8 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 return self._finalize_data()
             await asyncio.sleep(throttle_delay)
 
-            # Resolve the schedule mode BEFORE fetching, so the first cycle
-            # after startup already polls the right store: a 6017 answer here
-            # selects the legacy backup and its config reads happen in this
-            # same cycle, instead of the schedule entities sitting
-            # unavailable until the next full poll.
-            for unit in units:
-                if self._periodic_readable.get(unit["sysSn"]) is None:
-                    await self.async_probe_periodic_readable(unit["sysSn"])
+            # Resolve the store before fetching its settings in this cycle.
+            await self._async_refresh_periodic_schedules(units)
 
             # Fetch data per-inverter separately
             any_success = False
@@ -2505,7 +2761,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                         include_local_ip=(idx == 0),
                     )
                     inverter_data = self._parse_inverter_data(invertor)
-                    if self.is_legacy_backup_active(serial):
+                    if self._should_read_legacy_schedule(serial):
                         self._cache_legacy_state(
                             serial,
                             inverter_data,
@@ -2534,7 +2790,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             self.cloud_available = any_success
             if any_success:
                 self._last_full_poll_utc = dt_util.utcnow().isoformat(timespec="seconds")
-                await self._async_resolve_unknown_periodic_read()
             else:
                 _LOGGER.warning("All per-inverter fetches failed")
             return self._finalize_data()
@@ -2600,9 +2855,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
 
                 # Resolve the schedule mode before fetching; see the normal
                 # poll for why this must happen in the same cycle.
-                for unit in units:
-                    if self._periodic_readable.get(unit["sysSn"]) is None:
-                        await self.async_probe_periodic_readable(unit["sysSn"])
+                await self._async_refresh_periodic_schedules(units)
 
                 any_success = False
                 for idx, unit in enumerate(units):
@@ -2614,7 +2867,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                             include_local_ip=(idx == 0),
                         )
                         inverter_data = self._parse_inverter_data(invertor)
-                        if self.is_legacy_backup_active(serial):
+                        if self._should_read_legacy_schedule(serial):
                             self._cache_legacy_state(
                                 serial,
                                 inverter_data,
@@ -2642,7 +2895,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 if any_success:
                     self._last_full_poll = now
                     self._last_full_poll_utc = dt_util.utcnow().isoformat(timespec="seconds")
-                    await self._async_resolve_unknown_periodic_read()
                 else:
                     _LOGGER.warning("Alt mode: all per-inverter fetches failed during full poll")
             else:
@@ -2690,9 +2942,9 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                         if ev_sn:
                             ev_status = await self._read(
                                 self.api.getEvChargerStatusBySn, serial, ev_sn)
-                            if ev_status:
-                                self.data[serial][AlphaESSNames.evchargerstatus] = ev_status.get("evchargerStatus")
-                                self.data[serial][AlphaESSNames.evchargerstatusraw] = ev_status.get("evchargerStatus")
+                            status = self.parser.parse_ev_status(ev_status, ev_sn)
+                            self.data[serial][AlphaESSNames.evchargerstatus] = status
+                            self.data[serial][AlphaESSNames.evchargerstatusraw] = status
                             await asyncio.sleep(throttle_delay)
 
                         # Clear error count on success
@@ -2756,16 +3008,20 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             started = store.get(serial)
             return None if started is None else round(now - started, 1)
 
-        if self._has_periodic_schedule_snapshot(serial):
+        if self.has_periodic_schedule_snapshot(serial):
             governing_store = "periodic"
         elif self.is_legacy_backup_active(serial):
-            governing_store = "legacy-backup"
+            governing_store = (
+                "legacy-override" if self.get_periodic_read_state(serial) == PERIODIC_READ_EMPTY
+                else "legacy-backup"
+            )
         else:
             governing_store = "none"
 
         return {
             "governing_store": governing_store,
             "periodic_read": self.get_periodic_read_state(serial),
+            "control_profile": self.control_profile(serial),
             "periodic_write_denied": serial in self._periodic_write_denied,
             "capabilities": {
                 "working_mode": "unavailable_through_openapi",
@@ -2811,13 +3067,16 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         """Return whether the periodic schedule can be read on this account.
 
         "readable" - getTimeChargeBySn returns a schedule. "unreadable" - it is
-        rejected, usually 6017. "unknown" - no answer yet.
+        rejected with 6017. "no_schedule_data" - the API returned null for
+        all five schedule fields. "unknown" - no conclusive response yet.
 
-        Only an explicit 6017 result is classified as unreadable and permits a
-        legacy-only update. Unknown, empty and malformed reads fail closed.
+        Five nulls can select legacy controls only through the per-inverter
+        override and fresh, valid two-slot settings.
         """
         readable = self._periodic_readable.get(serial)
         if readable is None:
+            if serial in self._periodic_readable:
+                return PERIODIC_READ_EMPTY
             return PERIODIC_READ_UNKNOWN
         return PERIODIC_READ_OK if readable else PERIODIC_READ_UNAVAILABLE
 
@@ -2884,18 +3143,38 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             unit["LastPower"] = await self._read(self.api.getLastPowerData, serial)
             await asyncio.sleep(throttle_delay)
 
-        # Schedule state comes from the periodic API (primary). Only systems
-        # in legacy backup mode (definitive 6017) poll the legacy two-slot
-        # stores — for them it is the only schedule surface there is.
-        if self.is_legacy_backup_active(serial):
-            unit["ChargeConfig"] = await self._read(
-                self.api.getChargeConfigInfo, serial
-            )
-            await asyncio.sleep(throttle_delay)
-            unit["DisChargeConfig"] = await self._read(
-                self.api.getDisChargeConfigInfo, serial
-            )
-            await asyncio.sleep(throttle_delay)
+        legacy_schedule = self._should_read_legacy_schedule(serial)
+        reserve = self.reserve_enabled(serial)
+        if legacy_schedule or reserve:
+            async with self._schedule_locks.setdefault(serial, asyncio.Lock()):
+                self._backup_reserves.pop(serial, None)
+                charge = await self._read(self.api.getChargeConfigInfo, serial)
+                await asyncio.sleep(throttle_delay)
+                discharge = await self._read(self.api.getDisChargeConfigInfo, serial)
+                await asyncio.sleep(throttle_delay)
+                if legacy_schedule:
+                    if self.get_periodic_read_state(serial) == PERIODIC_READ_EMPTY:
+                        try:
+                            unit["ChargeConfig"] = self._normalise_legacy_side(
+                                "charge", charge, validate_values=True
+                            )
+                            unit["DisChargeConfig"] = self._normalise_legacy_side(
+                                "discharge", discharge, validate_values=True
+                            )
+                        except ScheduleWriteError as err:
+                            unit.pop("ChargeConfig", None)
+                            unit.pop("DisChargeConfig", None)
+                            _LOGGER.debug("Incomplete legacy settings for %s: %s", serial, err)
+                    else:
+                        unit["ChargeConfig"] = charge
+                        unit["DisChargeConfig"] = discharge
+                if reserve:
+                    try:
+                        config = self._reserve_discharge_config(charge, discharge)
+                    except HomeAssistantError:
+                        pass  # The number stays unavailable until a complete disabled configuration is read.
+                    else:
+                        self._backup_reserves[serial] = config["batUseCap"]
 
         if get_power:
             unit["OneDayPower"] = await self._read(self.api.getOneDayPowerBySn, serial, today)
@@ -2950,6 +3229,11 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             except Exception:
                 _LOGGER.debug("Failed to fetch local IP data", exc_info=True)
 
+        if not self._should_read_legacy_schedule(serial):
+            # A concurrent pre-write GET can change the selected store while
+            # telemetry is fetched. Discard any obsolete legacy projection.
+            unit.pop("ChargeConfig", None)
+            unit.pop("DisChargeConfig", None)
         return unit
 
     async def _fetch_per_inverter_local_data(self) -> None:

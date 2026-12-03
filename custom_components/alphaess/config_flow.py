@@ -19,6 +19,7 @@ from homeassistant.config_entries import (
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.selector import SelectSelector, SelectSelectorConfig
 
 from alphaess import alphaess
 from alphaess.alphaess import AlphaESSApiError
@@ -27,6 +28,7 @@ from .const import (
     AUTH_FAILURE_CODES,
     CONF_ALT_POLLING_MODE,
     CONF_ASSUME_SCHEDULE_FLAGS,
+    CONF_CONTROL_PROFILE,
     CONF_DISABLE_NOTIFICATIONS,
     CONF_FAST_SCAN_INTERVAL_SECONDS,
     CONF_INVERTER_MODEL,
@@ -40,6 +42,10 @@ from .const import (
     MAX_SCAN_INTERVAL_SECONDS,
     MIN_FAST_SCAN_INTERVAL_SECONDS,
     MIN_SCAN_INTERVAL_SECONDS,
+    PROFILE_AUTOMATIC,
+    PROFILE_LEGACY_SCHEDULE_ON_NULL,
+    PROFILE_PRICE_BASED,
+    PROFILE_SELF_CONSUMPTION_RESERVE,
     SUBENTRY_TYPE_INVERTER,
 )
 
@@ -472,6 +478,9 @@ class AlphaESSInverterSubentryFlowHandler(ConfigSubentryFlow):
                             **subentry.data,
                             CONF_IP_ADDRESS: ip,
                             CONF_DISABLE_NOTIFICATIONS: user_input.get(CONF_DISABLE_NOTIFICATIONS, True),
+                            CONF_CONTROL_PROFILE: user_input.get(
+                                CONF_CONTROL_PROFILE, subentry.data.get(CONF_CONTROL_PROFILE, PROFILE_AUTOMATIC)
+                            ),
                         },
                         reload_even_if_entry_is_unchanged=False,
                     )
@@ -485,6 +494,12 @@ class AlphaESSInverterSubentryFlowHandler(ConfigSubentryFlow):
                 CONF_DISABLE_NOTIFICATIONS,
                 default=subentry.data.get(CONF_DISABLE_NOTIFICATIONS, True),
             ): bool,
+            vol.Optional(
+                CONF_CONTROL_PROFILE, default=subentry.data.get(CONF_CONTROL_PROFILE, PROFILE_AUTOMATIC)
+            ): SelectSelector(SelectSelectorConfig(
+                options=[PROFILE_AUTOMATIC, PROFILE_PRICE_BASED, PROFILE_SELF_CONSUMPTION_RESERVE, PROFILE_LEGACY_SCHEDULE_ON_NULL],
+                translation_key="control_profile",
+            )),
             vol.Optional("confirm_unbind", default=False): bool,
         })
 

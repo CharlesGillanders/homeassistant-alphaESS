@@ -23,6 +23,7 @@ _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 1
 
 ATTR_LAST_CONFIRMED_STATE = "last_confirmed_state"
+ATTR_CONFIRMED_SCHEDULE_STORE = "confirmed_schedule_store"
 
 
 async def async_setup_entry(hass, entry, async_add_entities) -> None:
@@ -112,7 +113,10 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
             self._serial, self._coordinator_key
         )
         state = "unknown" if value is None else ("on" if value else "off")
-        return {ATTR_LAST_CONFIRMED_STATE: state}
+        attributes = {ATTR_LAST_CONFIRMED_STATE: state}
+        if value is not None and self._coordinator.has_periodic_schedule_snapshot(self._serial):
+            attributes[ATTR_CONFIRMED_SCHEDULE_STORE] = "periodic"
+        return attributes
 
     @callback
     def async_entity_id_changed(self, old_entity_id: str) -> None:
@@ -126,15 +130,14 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
         if last_state is None:
             return
         attributes = getattr(last_state, "attributes", {}) or {}
-        if ATTR_LAST_CONFIRMED_STATE in attributes:
-            restored = attributes[ATTR_LAST_CONFIRMED_STATE]
-            source = ATTR_LAST_CONFIRMED_STATE
-        else:
-            # One-time compatibility for states written before the dedicated
-            # attribute existed. New states always carry the attribute, even
-            # when the confirmed answer is unknown.
-            restored = last_state.state
-            source = "legacy entity state"
+        # Earlier versions saved an identical state for both schedule stores.
+        # Its source cannot be reconstructed when restoring after an upgrade.
+        if (
+            attributes.get(ATTR_CONFIRMED_SCHEDULE_STORE) != "periodic"
+            or not self._coordinator.has_periodic_schedule_snapshot(self._serial)
+        ):
+            return
+        restored = attributes.get(ATTR_LAST_CONFIRMED_STATE)
         if restored not in ("on", "off"):
             return
         value = 1 if restored == "on" else 0
@@ -145,8 +148,8 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
         else:
             self._coordinator.set_periodic_enable_intent(self._serial, ctr_dis=value)
         _LOGGER.debug(
-            "Restored %s=%s for %s from %s",
-            self._coordinator_key, value, self._serial, source,
+            "Restored periodic schedule flag %s=%s for %s",
+            self._coordinator_key, value, self._serial,
         )
 
     async def async_turn_on(self, **kwargs: Any) -> None:
